@@ -1,0 +1,615 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  USER
+  ADMIN
+  SUPER_ADMIN
+}
+
+enum AccountStatus {
+  ACTIVE
+  SUSPENDED
+  DISABLED
+}
+
+enum SubmissionStatus {
+  PENDING
+  UNDER_REVIEW
+  APPROVED
+  REJECTED
+}
+
+enum BusinessStatus {
+  DRAFT
+  VERIFIED
+  PUBLISHED
+  ARCHIVED
+}
+
+enum OperationalStatus {
+  ACTIVE
+  TEMPORARILY_CLOSED
+  PERMANENTLY_CLOSED
+}
+
+enum ListingMode {
+  PROFILE
+  STANDALONE
+}
+
+enum ListingTier {
+  FREE
+  PAID
+  FEATURED
+}
+
+enum ScrapeJobStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  PARTIALLY_COMPLETED
+  FAILED
+  CANCELLED
+  RETRYING
+}
+
+enum ScrapeTaskType {
+  URL_RESOLVE
+  GOOGLE_PLACES
+  WEBSITE_CRAWL
+  SOCIAL_DISCOVERY
+  CONTENT_EXTRACTION
+  ENTITY_MATCHING
+}
+
+enum ScrapeTaskStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+  SKIPPED
+  CANCELLED
+}
+
+enum SourceType {
+  USER_SUBMISSION
+  GOOGLE_PLACES_API
+  OFFICIAL_WEBSITE
+  SOCIAL_PROFILE
+  ADMIN_MANUAL
+}
+
+enum VerificationStatus {
+  UNVERIFIED
+  SOURCE_FOUND
+  VERIFIED
+  CONFLICTED
+  REJECTED
+}
+
+enum ContactType {
+  EMAIL
+  PHONE
+  WHATSAPP
+  SUPPORT_EMAIL
+  SUPPORT_PHONE
+}
+
+enum SocialPlatform {
+  FACEBOOK
+  INSTAGRAM
+  LINKEDIN
+  YOUTUBE
+  X
+  TIKTOK
+  OTHER
+}
+
+enum ReviewSentiment {
+  POSITIVE
+  NEUTRAL
+  NEGATIVE
+}
+
+model Role {
+  id          String   @id @default(cuid())
+  name        UserRole @unique
+  description String?  @db.VarChar(255)
+  permissions Json?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  users User[]
+}
+
+model User {
+  id           String        @id @default(cuid())
+  email        String        @unique @db.VarChar(191)
+  passwordHash String        @db.VarChar(255)
+  name         String        @db.VarChar(150)
+  role         UserRole      @default(USER)
+  roleId       String?
+  status       AccountStatus @default(ACTIVE)
+  emailVerified Boolean      @default(false)
+  lastLoginAt  DateTime?
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+  deletedAt    DateTime?
+
+  roleRef             Role?                @relation(fields: [roleId], references: [id], onDelete: SetNull)
+  refreshTokens       RefreshToken[]
+  submissions         BusinessSubmission[] @relation("SubmittedByUser")
+  reviewedSubmissions BusinessSubmission[] @relation("ReviewedByAdmin")
+  ownedBusinesses     Business[]           @relation("BusinessOwner")
+  scrapeJobs          ScrapeJob[]          @relation("ScrapeTriggeredBy")
+  verifications       Verification[]       @relation("VerifiedByAdmin")
+  reviews             BusinessReview[]
+  auditLogs           AuditLog[]
+
+  @@index([role])
+  @@index([status])
+  @@index([deletedAt])
+}
+
+model RefreshToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique @db.VarChar(191)
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Business {
+  id                 String         @id @default(cuid())
+  slug               String         @unique @db.VarChar(191)
+  name               String         @db.VarChar(191)
+  normalizedName     String         @db.VarChar(191)
+  category           String         @db.VarChar(120)
+  description        String?        @db.Text
+  logoUrl            String?        @db.VarChar(512)
+  website            String?        @db.VarChar(512)
+  domain             String?        @db.VarChar(191)
+  placeId            String?        @unique @db.VarChar(191)
+  googleMapsUrl      String?        @db.VarChar(1024)
+  plusCode           String?        @db.VarChar(64)
+  country            String?        @db.VarChar(100)
+  city               String?        @db.VarChar(120)
+  address            String?        @db.VarChar(512)
+  lat                Float?
+  lng                Float?
+  primaryPhone       String?        @db.VarChar(64)
+  primaryEmail       String?        @db.VarChar(191)
+  whatsappAddress    String?        @db.VarChar(191)
+  photos             Json?
+  googleRating       Float?
+  googleReviewCount  Int?
+  reviewCount        Int            @default(0)
+  ratingSum          Int            @default(0)
+  averageRating      Float          @default(0)
+  listingMode        ListingMode    @default(STANDALONE)
+  listingTier        ListingTier    @default(FREE)
+  isPaid             Boolean        @default(false)
+  isPromoted         Boolean        @default(false)
+  status             BusinessStatus @default(DRAFT)
+  operationalStatus  OperationalStatus @default(ACTIVE)
+  closedDate         String?        @db.VarChar(64)
+  closureNote        String?        @db.VarChar(512)
+  verificationStatus VerificationStatus @default(UNVERIFIED)
+  confidenceScore    Int            @default(0)
+  ownerId            String?
+  publishedAt        DateTime?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+  deletedAt          DateTime?
+
+  owner           User?                @relation("BusinessOwner", fields: [ownerId], references: [id], onDelete: SetNull)
+  submissions     BusinessSubmission[]
+  locations       BusinessLocation[]
+  contacts        BusinessContact[]
+  socials         BusinessSocial[]
+  products        BusinessProduct[]
+  services        BusinessService[]
+  people          BusinessPerson[]
+  hours           BusinessHour[]
+  scrapeJobs      ScrapeJob[]
+  sources         BusinessSource[]
+  extractedFields ExtractedField[]
+  verifications   Verification[]
+  reviews         BusinessReview[]
+
+  @@index([name])
+  @@index([normalizedName])
+  @@index([domain])
+  @@index([category])
+  @@index([city])
+  @@index([status])
+  @@index([status, category, city])
+  @@index([status, operationalStatus, isPromoted, averageRating])
+  @@index([status, isPromoted, averageRating])
+  @@index([country, city])
+  @@index([deletedAt])
+}
+
+model BusinessSubmission {
+  id               String           @id @default(cuid())
+  submittedById    String
+  reviewedById     String?
+  businessId       String?
+  businessName     String           @db.VarChar(191)
+  googleMapsUrl    String?          @db.VarChar(1024)
+  officialWebsite  String?          @db.VarChar(512)
+  canonicalDomain  String?          @db.VarChar(191)
+  category         String           @db.VarChar(120)
+  country          String           @db.VarChar(100)
+  city             String           @db.VarChar(120)
+  description      String?          @db.Text
+  submitterName    String           @db.VarChar(150)
+  submitterEmail   String           @db.VarChar(191)
+  status           SubmissionStatus @default(PENDING)
+  reviewNotes      String?          @db.Text
+  duplicateMatchId String?          @db.VarChar(191)
+  reviewedAt       DateTime?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+  deletedAt        DateTime?
+
+  submittedBy User       @relation("SubmittedByUser", fields: [submittedById], references: [id], onDelete: Cascade)
+  reviewedBy  User?      @relation("ReviewedByAdmin", fields: [reviewedById], references: [id], onDelete: SetNull)
+  business    Business?  @relation(fields: [businessId], references: [id], onDelete: SetNull)
+  scrapeJobs  ScrapeJob[]
+
+  @@index([submittedById])
+  @@index([businessId])
+  @@index([status])
+  @@index([canonicalDomain])
+  @@index([createdAt])
+}
+
+model BusinessLocation {
+  id           String             @id @default(cuid())
+  businessId   String
+  label        String?            @db.VarChar(120)
+  addressLine  String             @db.VarChar(512)
+  city         String?            @db.VarChar(120)
+  state        String?            @db.VarChar(120)
+  postalCode   String?            @db.VarChar(40)
+  country      String?            @db.VarChar(100)
+  lat          Float?
+  lng          Float?
+  isPrimary    Boolean            @default(false)
+  sourceType   SourceType         @default(ADMIN_MANUAL)
+  verification VerificationStatus @default(UNVERIFIED)
+  createdAt    DateTime           @default(now())
+  updatedAt    DateTime           @updatedAt
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@index([businessId])
+}
+
+model BusinessContact {
+  id           String             @id @default(cuid())
+  businessId   String
+  type         ContactType
+  value        String             @db.VarChar(255)
+  label        String?            @db.VarChar(100)
+  isPrimary    Boolean            @default(false)
+  sourceType   SourceType         @default(ADMIN_MANUAL)
+  verification VerificationStatus @default(UNVERIFIED)
+  createdAt    DateTime           @default(now())
+  updatedAt    DateTime           @updatedAt
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@index([businessId])
+  @@index([type, value])
+}
+
+model BusinessSocial {
+  id           String             @id @default(cuid())
+  businessId   String
+  platform     SocialPlatform
+  profileUrl   String             @db.VarChar(512)
+  handle       String?            @db.VarChar(120)
+  sourceUrl    String?            @db.VarChar(512)
+  verification VerificationStatus @default(SOURCE_FOUND)
+  createdAt    DateTime           @default(now())
+  updatedAt    DateTime           @updatedAt
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@unique([businessId, profileUrl(length: 191)])
+  @@index([businessId])
+  @@index([platform])
+}
+
+model BusinessProduct {
+  id           String             @id @default(cuid())
+  businessId   String
+  name         String             @db.VarChar(191)
+  description  String?            @db.Text
+  priceText    String?            @db.VarChar(64)
+  sourceUrl    String?            @db.VarChar(512)
+  verification VerificationStatus @default(SOURCE_FOUND)
+  createdAt    DateTime           @default(now())
+  updatedAt    DateTime           @updatedAt
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@index([businessId])
+}
+
+model BusinessService {
+  id           String             @id @default(cuid())
+  businessId   String
+  name         String             @db.VarChar(191)
+  description  String?            @db.Text
+  sourceUrl    String?            @db.VarChar(512)
+  verification VerificationStatus @default(SOURCE_FOUND)
+  createdAt    DateTime           @default(now())
+  updatedAt    DateTime           @updatedAt
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@index([businessId])
+}
+
+model BusinessPerson {
+  id           String             @id @default(cuid())
+  businessId   String
+  fullName     String             @db.VarChar(191)
+  designation  String?            @db.VarChar(150)
+  sourceUrl    String?            @db.VarChar(512)
+  verification VerificationStatus @default(UNVERIFIED)
+  createdAt    DateTime           @default(now())
+  updatedAt    DateTime           @updatedAt
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@index([businessId])
+}
+
+model BusinessHour {
+  id          String   @id @default(cuid())
+  businessId  String
+  dayOfWeek   String   @db.VarChar(20)
+  openTime    String?  @db.VarChar(32)
+  closeTime   String?  @db.VarChar(32)
+  isClosed    Boolean  @default(false)
+  rawText     String?  @db.VarChar(255)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@index([businessId])
+}
+
+model ScrapeJob {
+  id              String          @id @default(cuid())
+  businessId      String?
+  submissionId    String?
+  triggeredById   String?
+  targetUrl       String          @db.VarChar(1024)
+  resolvedUrl     String?         @db.VarChar(1024)
+  websiteUrl      String?         @db.VarChar(512)
+  placeId         String?         @db.VarChar(191)
+  status          ScrapeJobStatus @default(QUEUED)
+  progressPercent Int             @default(0)
+  currentStage    String?         @db.VarChar(120)
+  maxPages        Int             @default(20)
+  maxDepth        Int             @default(2)
+  summaryJson     Json?
+  errorMessage    String?         @db.Text
+  startedAt       DateTime?
+  completedAt     DateTime?
+  cancelledAt     DateTime?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  business        Business?           @relation(fields: [businessId], references: [id], onDelete: SetNull)
+  submission      BusinessSubmission? @relation(fields: [submissionId], references: [id], onDelete: SetNull)
+  triggeredBy     User?               @relation("ScrapeTriggeredBy", fields: [triggeredById], references: [id], onDelete: SetNull)
+  tasks           ScrapeTask[]
+  pages           ScrapePage[]
+  sources         BusinessSource[]
+  extractedFields ExtractedField[]
+
+  @@index([businessId])
+  @@index([submissionId])
+  @@index([triggeredById])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model ScrapeTask {
+  id           String           @id @default(cuid())
+  scrapeJobId  String
+  taskType     ScrapeTaskType
+  status       ScrapeTaskStatus @default(PENDING)
+  attempts     Int              @default(0)
+  message      String?          @db.VarChar(512)
+  metadata     Json?
+  errorMessage String?          @db.Text
+  startedAt    DateTime?
+  completedAt  DateTime?
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+
+  scrapeJob ScrapeJob @relation(fields: [scrapeJobId], references: [id], onDelete: Cascade)
+
+  @@index([scrapeJobId])
+  @@index([status])
+  @@index([taskType])
+}
+
+model ScrapePage {
+  id          String   @id @default(cuid())
+  scrapeJobId String
+  url         String   @db.VarChar(768)
+  pageType    String   @db.VarChar(50)
+  title       String?  @db.VarChar(255)
+  httpStatus  Int?
+  depth       Int      @default(0)
+  engineUsed  String   @db.VarChar(32)
+  contentHash String?  @db.VarChar(64)
+  byteLength  Int?
+  fetchedAt   DateTime @default(now())
+
+  scrapeJob ScrapeJob @relation(fields: [scrapeJobId], references: [id], onDelete: Cascade)
+
+  @@index([scrapeJobId])
+  @@index([pageType])
+}
+
+model BusinessSource {
+  id          String     @id @default(cuid())
+  businessId  String?
+  scrapeJobId String?
+  sourceType  SourceType
+  sourceUrl   String     @db.VarChar(768)
+  sourceTitle String?    @db.VarChar(255)
+  attribution String?    @db.VarChar(255)
+  retrievedAt DateTime   @default(now())
+  metadata    Json?
+  createdAt   DateTime   @default(now())
+
+  business        Business?        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  scrapeJob       ScrapeJob?       @relation(fields: [scrapeJobId], references: [id], onDelete: SetNull)
+  extractedFields ExtractedField[]
+
+  @@index([businessId])
+  @@index([scrapeJobId])
+  @@index([sourceType])
+}
+
+model ExtractedField {
+  id                 String             @id @default(cuid())
+  businessId         String?
+  scrapeJobId        String
+  sourceId           String?
+  category           String             @db.VarChar(64)
+  fieldKey           String             @db.VarChar(100)
+  fieldValue         String             @db.Text
+  normalizedValue    String?            @db.VarChar(255)
+  confidenceScore    Int                @default(50)
+  verificationStatus VerificationStatus @default(SOURCE_FOUND)
+  conflictGroupKey   String?            @db.VarChar(120)
+  extractedAt        DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  business      Business?       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  scrapeJob     ScrapeJob       @relation(fields: [scrapeJobId], references: [id], onDelete: Cascade)
+  source        BusinessSource? @relation(fields: [sourceId], references: [id], onDelete: SetNull)
+  verifications Verification[]
+
+  @@index([businessId])
+  @@index([scrapeJobId])
+  @@index([verificationStatus])
+  @@index([category, fieldKey, verificationStatus])
+}
+
+model Verification {
+  id               String             @id @default(cuid())
+  businessId       String?
+  extractedFieldId String
+  reviewedById     String
+  previousStatus   VerificationStatus
+  newStatus        VerificationStatus
+  notes            String?            @db.Text
+  createdAt        DateTime           @default(now())
+
+  business       Business?      @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  extractedField ExtractedField @relation(fields: [extractedFieldId], references: [id], onDelete: Cascade)
+  reviewedBy     User           @relation("VerifiedByAdmin", fields: [reviewedById], references: [id], onDelete: Cascade)
+
+  @@index([businessId])
+  @@index([extractedFieldId])
+  @@index([reviewedById])
+}
+
+model BusinessReview {
+  id           String           @id @default(cuid())
+  businessId   String
+  userId       String?
+  authorName   String           @db.VarChar(150)
+  rating       Int
+  comment      String           @db.Text
+  sourceType   SourceType       @default(ADMIN_MANUAL)
+  externalRef  String?          @db.VarChar(191)
+  sentiment    ReviewSentiment?
+  publishedAt  DateTime         @default(now())
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+  deletedAt    DateTime?
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  user     User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([businessId])
+  @@index([userId])
+  @@index([sentiment])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  actorEmail String?  @db.VarChar(191)
+  actorRole  String?  @db.VarChar(32)
+  action     String   @db.VarChar(120)
+  entityType String   @db.VarChar(80)
+  entityId   String?  @db.VarChar(191)
+  ipAddress  String?  @db.VarChar(64)
+  details    Json?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([actorId])
+  @@index([action])
+  @@index([entityType, entityId])
+  @@index([createdAt])
+}
+
+model SystemSetting {
+  key         String   @id @db.VarChar(120)
+  value       Json
+  description String?  @db.VarChar(255)
+  updatedBy   String?  @db.VarChar(191)
+  updatedAt   DateTime @updatedAt
+}
+
+model CollectionJob {
+ id String @id @default(cuid())
+ owner String
+ criteria Json
+ status String @default("DISCOVERY")
+ queue Json
+ cursor Int @default(0)
+ approved Int @default(0)
+ denied Int @default(0)
+ requests Int @default(0)
+ version Int @default(0)
+ error String?
+ createdAt DateTime @default(now())
+ updatedAt DateTime @updatedAt
+ @@index([status,updatedAt])
+}
+
+model CollectionUsage {
+ day String @id
+ requests Int @default(0)
+}

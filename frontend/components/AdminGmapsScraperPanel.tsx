@@ -1,0 +1,1 @@
+export function AdminGmapsScraperPanel(){ return <a className="underline" href="/admin/intelligence">Open admin collection dashboard</a> }
