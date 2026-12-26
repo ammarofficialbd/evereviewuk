@@ -1393,10 +1393,7 @@ export function BusinessDetailView({ businessId }: { businessId: string }) {
             </div>
 
             <div className="lg:col-span-7 space-y-4">
-              {isPublished && business.directoryRecord && <GoogleReviews key={business.id} businessId={business.id} />}
-              <h2 className="font-display text-3xl font-extrabold italic uppercase text-[#0B1219]">
-                Community Reviews ({bizReviews.length})
-              </h2>
+              <GoogleReviews key={business.id} businessId={business.id} enabled={!!(isPublished && business.directoryRecord)} communityCount={bizReviews.length}>
 
               {bizReviews.length === 0 ? (
                 <div className="bg-white rounded-2xl border border-[#DFDDD0] p-8 text-center space-y-3">
@@ -1404,7 +1401,7 @@ export function BusinessDetailView({ businessId }: { businessId: string }) {
                     <MessageSquare className="w-5 h-5" aria-hidden="true" />
                   </div>
                   <h3 className="font-display text-2xl font-extrabold italic uppercase text-[#0B1219]">
-                    No Community Reviews Yet
+                    No EveryView Reviews Yet
                   </h3>
                   <p className="text-sm text-[#5A606B] max-w-sm mx-auto">
                     {isPublished
@@ -1467,6 +1464,7 @@ export function BusinessDetailView({ businessId }: { businessId: string }) {
                   })}
                 </div>
               )}
+              </GoogleReviews>
             </div>
           </div>
         </section>

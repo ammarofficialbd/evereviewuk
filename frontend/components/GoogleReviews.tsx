@@ -1,15 +1,26 @@
 ﻿'use client';
 
 import { useEffect, useState } from 'react';
+import { StarDisplay } from './StarRating';
 import { apiRequest } from '@/lib/backend-api';
 
 type Result = {
   total: number;
   items: { id: string; authorName: string; comment: string; rating: number }[];
-  url?: string | null;
 };
 
-export function GoogleReviews({ businessId }: { businessId: string }) {
+export function GoogleReviews({
+  businessId,
+  enabled,
+  communityCount,
+  children,
+}: {
+  businessId: string;
+  enabled: boolean;
+  communityCount: number;
+  children: React.ReactNode;
+}) {
+  const [refresh, reload] = useState(0);
   const [result, setResult] = useState<Result>();
   const [expanded, showAll] = useState(false);
   const [page, setPage] = useState(1);
@@ -17,6 +28,7 @@ export function GoogleReviews({ businessId }: { businessId: string }) {
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
+    if (!enabled) return;
     setLoading(true);
     setFailed(false);
     const controller = new AbortController();
@@ -40,96 +52,105 @@ export function GoogleReviews({ businessId }: { businessId: string }) {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [businessId, page]);
-  if (!result?.items.length) return null;
-  const { items, url } = result;
+  }, [businessId, page, enabled, refresh]);
+  const { items = [], total = 0 } = result ?? {};
   return (
-    <section
-      aria-label="Google reviews"
-      className="rounded-2xl border border-stone-200 bg-white px-5 py-4"
-    >
-      <div className="flex flex-wrap justify-between gap-2 items-center">
-        <h2 className="font-display font-bold text-xl">
-          Google reviews ({result.total})
-        </h2>
-        {url?.startsWith('https://www.google.com/maps/place/') && (
-          <a
-            href={url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-teal-800 underline text-sm"
-          >
-            Open Google Maps
-          </a>
-        )}
-      </div>
-      <p className="mt-1 text-xs text-stone-600">
-        Selected reviews from Google Maps. These ratings are separate from the
-        community score.
-      </p>
-      <div className="divide-y divide-stone-200">
-        {items.slice(0, expanded ? items.length : 3).map((r) => (
-          <article key={r.id} className="py-4">
-            <div className="flex flex-wrap gap-2 justify-between items-center">
-              <strong className="break-words min-w-0">{r.authorName}</strong>
-              <span
-                aria-label={r.rating + ' out of 5 stars'}
-                className="text-sm font-bold"
-              >
-                <span aria-hidden className="text-amber-600">
-                  {'★'.repeat(r.rating)}
-                </span>{' '}
-                {r.rating}/5
-              </span>
-            </div>
-            <p className="mt-2 text-sm leading-6 break-words whitespace-pre-wrap">
-              {r.comment}
-            </p>
-          </article>
-        ))}
-      </div>
-      {items.length > 3 && (
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={() => showAll(!expanded)}
-          className="text-teal-800 text-sm font-bold"
-        >
-          {expanded
-            ? 'Show fewer reviews'
-            : 'Show ' + items.length + ' reviews on this page'}
-        </button>
-      )}
+    <section aria-label="Community Reviews" className="space-y-4">
+      <h2 className="font-display text-3xl font-extrabold italic uppercase text-[#0B1219]">
+        Community Reviews ({communityCount + total})
+      </h2>
+      {enabled && !result && !failed && <p role="status">Loading reviews...</p>}
       {failed && (
         <p role="alert">
-          Could not load the requested page. Showing the previous results.
+          Could not load reviews.{' '}
+          <button
+            type="button"
+            className="underline"
+            onClick={() => reload((v) => v + 1)}
+          >
+            Retry
+          </button>
         </p>
       )}
-      {result.total > 40 && (
-        <div className="flex justify-between gap-2 mt-3">
-          <button
-            disabled={loading || page === 1}
-            onClick={() => {
-              showAll(true);
-              setPage(page - 1);
-            }}
-          >
-            Previous
-          </button>
-          <span>
-            Page {shownPage} of {Math.ceil(result.total / 40)}
-          </span>
-          <button
-            disabled={loading || page * 40 >= result.total}
-            onClick={() => {
-              showAll(true);
-              setPage(page + 1);
-            }}
-          >
-            Next
-          </button>
+      {total > 0 && (
+        <div className="space-y-3">
+          <div className="space-y-3">
+            {items.slice(0, expanded ? items.length : 3).map((r) => {
+              // Preserve both endpoints and the midpoint of the original scale.
+              const rating = Math.round(1 + (r.rating - 1) * 1.5);
+              return (
+                <article
+                  key={r.id}
+                  className="bg-white rounded-xl border border-[#DFDDD0] p-5"
+                >
+                  <div className="flex flex-wrap gap-2 justify-between items-center">
+                    <div>
+                      <strong className="text-sm text-[#0B1219] break-words">
+                        {r.authorName}
+                      </strong>
+                      <span className="block text-xs text-[#6B7280]">
+                        Imported review
+                      </span>
+                    </div>
+                    <div
+                      className="flex items-center gap-2"
+                      title="Converted to the seven-star scale"
+                    >
+                      <StarDisplay rating={rating} size="sm" />
+                      <span className="text-sm font-extrabold tabular-nums text-[#0B1219]">
+                        {rating}/7
+                      </span>
+                    </div>
+                  </div>
+                  <p className="mt-3 text-sm text-[#2A3038] leading-relaxed break-words whitespace-pre-wrap">
+                    {r.comment}
+                  </p>
+                </article>
+              );
+            })}
+          </div>
+          {items.length > 3 && (
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() => showAll(!expanded)}
+              className="text-[#1A5CFF] text-sm font-bold"
+            >
+              {expanded
+                ? 'Show fewer reviews'
+                : 'Show ' + items.length + ' reviews on this page'}
+            </button>
+          )}
+
+          {total > 40 && (
+            <div className="flex justify-between gap-2 mt-3">
+              <button
+                disabled={loading || page === 1}
+                onClick={() => {
+                  showAll(true);
+                  setPage(page - 1);
+                }}
+              >
+                Previous
+              </button>
+              <span>
+                Page {shownPage} of {Math.ceil(total / 40)}
+              </span>
+              <button
+                disabled={loading || page * 40 >= total}
+                onClick={() => {
+                  showAll(true);
+                  setPage(page + 1);
+                }}
+              >
+                Next
+              </button>
+            </div>
+          )}
         </div>
       )}
+      {(communityCount > 0 || (!total && (!enabled || !!result || failed))) &&
+        children}
     </section>
   );
 }

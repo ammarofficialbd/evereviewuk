@@ -60,7 +60,9 @@ type Summary = {
   denied: number;
   requests: number;
 };
+type Limits = { daily: number; job: number; resetAt: number };
 type Job = Summary & {
+  skipped?: number;
   stagedReviews?: number;
   retry?: { attempt: number; at: number; limited: boolean };
   version: number;
@@ -134,6 +136,7 @@ export function CollectionPanel({
     [busy, lock] = useState(false),
     [source, choose] = useState(initial ? 'websites' : 'chromium'),
     [usage, count] = useState(0);
+  const [limits, setLimits] = useState<Limits>();
   const [matches, show] = useState<Match[]>([]);
   const running = job?.status === 'COLLECT' || job?.status === 'DISCOVERY';
   const polling = running || job?.status === 'WAITING';
@@ -141,10 +144,12 @@ export function CollectionPanel({
     async (id?: string) => {
       const data = await apiRequest<{
         jobs: Summary[];
+        limits?: Limits;
         usage?: { requests: number };
       }>(root);
       list(data.jobs);
       if (approvals) setPending(await apiRequest<Pending[]>(root + '/pending'));
+      setLimits(data.limits);
       count(data.usage?.requests ?? 0);
       if (id) {
         const next = await apiRequest<Job>(root + '/' + id);
@@ -176,6 +181,16 @@ export function CollectionPanel({
       clearTimeout(timer);
     };
   }, [running, polling, job, refresh]);
+  useEffect(() => {
+    const sync = () => {
+      if (!busy && !polling)
+        void refresh(job?.item ? undefined : job?.id).catch((e) =>
+          report(e.message),
+        );
+    };
+    window.addEventListener('focus', sync);
+    return () => window.removeEventListener('focus', sync);
+  }, [busy, polling, refresh, job]);
   async function run(fn: () => Promise<void>) {
     if (busy) return;
     lock(true);
@@ -336,7 +351,20 @@ export function CollectionPanel({
           {approvals ? 'Back to Approval List' : '+ New collection'}
         </button>
         <p className="text-xs text-stone-600">
-          {usage} outbound requests today (UTC)
+          {usage}
+          {limits && ' / ' + limits.daily} outbound requests today (UTC)
+          {limits && (
+            <span className="block mt-1">
+              {Math.max(0, limits.daily - usage)} remaining across all jobs.
+              Resets {new Date(limits.resetAt).toLocaleString()}.
+            </span>
+          )}
+          {limits && usage >= limits.daily && (
+            <strong className="block mt-1 text-amber-800">
+              Daily budget used. New collection work will wait for the reset.
+              Saved businesses can still be reviewed.
+            </strong>
+          )}
         </p>
         <div className="space-y-2 max-h-[620px] overflow-auto">
           <h3 className="font-bold mb-2">Collection jobs</h3>
@@ -471,9 +499,10 @@ export function CollectionPanel({
               <label className="block rounded-xl border border-teal-200 bg-teal-50 p-4 text-sm">
                 <input name="reviewRights" type="checkbox" />{' '}
                 <strong>Include Google reviews</strong>. Collect written reviews
-                per listing, including previously found businesses. I have
-                explicit permission to collect, store and republish these
-                reviews. Public visibility alone does not grant permission.
+                for new listings only. For saved businesses use Collect reviews
+                only. I have explicit permission to collect, store and republish
+                these reviews. Public visibility alone does not grant
+                permission.
               </label>
             )}
             {source === 'chromium' && (
@@ -505,12 +534,14 @@ export function CollectionPanel({
             </div>
             <progress
               className="w-full accent-teal-700"
-              value={job.collected}
-              max={job.total || 1}
+              value={job.collected - (job.skipped ?? 0)}
+              max={job.total - (job.skipped ?? 0) || 1}
             />
             <p>
-              {job.collected} of {job.total} collected · {job.approved} saved ·{' '}
-              {job.denied} denied · {job.requests} requests
+              {job.collected - (job.skipped ?? 0)} of{' '}
+              {job.total - (job.skipped ?? 0)} collected · {job.approved} saved
+              · {job.denied} denied · {job.requests}
+              {limits && ' / ' + limits.job} job requests
             </p>
             <div className="flex flex-wrap gap-2">
               {item && !item.reviewsOnly && (
@@ -538,6 +569,16 @@ export function CollectionPanel({
                   Collect remaining businesses
                 </button>
               )}
+              {['FAILED', 'WAITING'].includes(job.status) &&
+                job.progress.includes('Pending') && (
+                  <button
+                    className={primary}
+                    disabled={busy}
+                    onClick={() => act('reviewSaved')}
+                  >
+                    Review completed businesses now
+                  </button>
+                )}
               {(running || item) && (
                 <button
                   disabled={busy}
@@ -615,12 +656,15 @@ export function CollectionPanel({
                 role="status"
                 className="rounded-lg bg-amber-50 p-3 text-amber-900"
               >
-                {job.retry.attempt <= 3
-                  ? 'Automatic retry ' +
-                    job.retry.attempt +
-                    ' of 3 scheduled for ' +
+                {job.retry.attempt === 0
+                  ? 'Collection will resume automatically at ' +
                     new Date(job.retry.at).toLocaleString()
-                  : 'Retry limit reached. Waiting for the cooldown to end.'}{' '}
+                  : job.retry.attempt <= 3
+                    ? 'Automatic retry ' +
+                      job.retry.attempt +
+                      ' of 3 scheduled for ' +
+                      new Date(job.retry.at).toLocaleString()
+                    : 'Retry limit reached. Waiting for the cooldown to end.'}{' '}
                 {job.retry.limited &&
                   'Other Maps jobs are on hold during the cooldown.'}
               </p>
@@ -646,38 +690,41 @@ export function CollectionPanel({
                 <summary className="font-semibold cursor-pointer">
                   Approval List (
                   {job.progress.filter((p) => p === 'Pending').length} pending)
+                  {!!job.skipped && ' - ' + job.skipped + ' duplicates skipped'}
                 </summary>
                 <ol className="mt-2 max-h-44 overflow-y-auto">
-                  {job.results.map((name, i) => (
-                    <li
-                      key={i}
-                      aria-current={job.cursor === i ? 'step' : undefined}
-                      className={
-                        'flex justify-between gap-2 py-1 px-2 rounded ' +
-                        (job.cursor === i
-                          ? 'bg-teal-50 text-teal-900 font-semibold'
-                          : 'text-stone-600')
-                      }
-                    >
-                      <button
-                        className="text-left enabled:underline"
-                        disabled={
-                          busy ||
-                          !item ||
-                          job.progress[i] !== 'Pending' ||
-                          i === job.cursor
+                  {job.results.map((name, i) =>
+                    job.progress[i] === 'duplicate' ? null : (
+                      <li
+                        key={i}
+                        aria-current={job.cursor === i ? 'step' : undefined}
+                        className={
+                          'flex justify-between gap-2 py-1 px-2 rounded ' +
+                          (job.cursor === i
+                            ? 'bg-teal-50 text-teal-900 font-semibold'
+                            : 'text-stone-600')
                         }
-                        onClick={() => act('select', { index: i })}
                       >
-                        {i + 1}. {name}
-                      </button>
-                      <small>
-                        {running && i === job.cursor
-                          ? 'Collecting'
-                          : job.progress[i]}
-                      </small>
-                    </li>
-                  ))}
+                        <button
+                          className="text-left enabled:underline"
+                          disabled={
+                            busy ||
+                            !item ||
+                            job.progress[i] !== 'Pending' ||
+                            i === job.cursor
+                          }
+                          onClick={() => act('select', { index: i })}
+                        >
+                          {i + 1}. {name}
+                        </button>
+                        <small>
+                          {running && i === job.cursor
+                            ? 'Collecting'
+                            : job.progress[i]}
+                        </small>
+                      </li>
+                    ),
+                  )}
                 </ol>
               </details>
             )}
@@ -896,6 +943,14 @@ export function CollectionPanel({
                           : String(f.get(k) || '').trim() || null,
                       ]),
                     );
+                    if (
+                      item.mapsReviews?.length &&
+                      !f.getAll('reviewRefs').length &&
+                      !confirm(
+                        'No Google reviews selected. Save the business without publishing any reviews and discard this batch?',
+                      )
+                    )
+                      return;
                     const link = f.get('link') || undefined;
                     void run(async () => {
                       const found = await post<Match[]>(

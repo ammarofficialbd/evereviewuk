@@ -316,6 +316,14 @@ export async function enrichSite(
   let attempted = 0;
   let sitemapChecked = false;
   while (pages.length && attempted < cap) {
+    if (
+      attempted >= 8 &&
+      pages.every((link) => locationRank(link, item) === 4)
+    ) {
+      checked(item, url, 'Stopped after priority pages to conserve requests');
+      pages.length = 0;
+      break;
+    }
     const target = pages.shift()!;
     const host = new URL(target).hostname;
     if (seen.has(target) || blocked.has(host)) continue;

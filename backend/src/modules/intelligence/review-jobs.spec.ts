@@ -41,6 +41,7 @@ function setup() {
         reviews: [{ externalRef: 'google-maps:old' }],
       }),
     },
+    collectionUsage: { findUnique: jest.fn().mockResolvedValue(null) },
     businessReview: { upsert: jest.fn() },
     collectionJob: {
       findUnique: jest
@@ -247,4 +248,38 @@ it('keeps other Maps jobs out of the queue during a rate limit', async () => {
       (x: any) => x.criteria.equals,
     ),
   ).toEqual(['websites', 'catalog']);
+});
+
+it('waits until the UTC reset with the existing queue intact instead of opening Maps or failing at 600', async () => {
+  const { controller, db, job } = setup();
+  const active = { ...job, status: 'COLLECT', requests: 144 };
+  db.collectionJob.findFirst.mockResolvedValue(active);
+  db.collectionUsage.findUnique.mockResolvedValue({ requests: 600 });
+  const calls = (withReviewListing as jest.Mock).mock.calls.length;
+  await controller.tick();
+  const saved = db.collectionJob.updateMany.mock.calls[0][0].data;
+  expect(saved.status).toBe('WAITING');
+  expect(saved.queue).toBeUndefined();
+  const schedule = readSchedule(saved.error)!;
+  expect(schedule).toMatchObject({
+    phase: 'COLLECT',
+    attempt: 0,
+    limited: false,
+  });
+  expect(new Date(schedule.at).toISOString().slice(11)).toBe('00:00:00.000Z');
+  expect((withReviewListing as jest.Mock).mock.calls).toHaveLength(calls);
+});
+it('opens already collected records without spending quota', async () => {
+  const { controller, db, job } = setup();
+  job.status = 'WAITING';
+  job.queue = [
+    { maps: { href } },
+    { record: { name: 'Ready' }, collectedAt: 'today' },
+  ];
+  await controller.action('job', { version: 1, action: 'reviewSaved' }, user);
+  expect(db.collectionJob.update.mock.calls[0][0].data).toMatchObject({
+    cursor: 1,
+    status: 'REVIEW',
+  });
+  expect(db.collectionUsage.findUnique).not.toHaveBeenCalled();
 });

@@ -33,7 +33,7 @@ export function checkResponse(
 // WAITING jobs use the existing error column for a small restart-safe schedule.
 const schedule = z.object({
   phase: z.enum(['DISCOVERY', 'COLLECT']),
-  attempt: z.number().int().min(1).max(4),
+  attempt: z.number().int().min(0).max(4),
   at: z.number().int().positive(),
   limited: z.boolean(),
   reason: z.string().max(60),

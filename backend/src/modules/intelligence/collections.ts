@@ -1,3 +1,4 @@
+import { knownListings, markRepeatedListings } from './collection-history';
 import {
   mapsPacer,
   readSchedule,
@@ -51,6 +52,7 @@ const command = z
   .object({
     version: z.number().int(),
     action: z.enum([
+      'reviewSaved',
       'recrawl',
       'batch',
       'select',
@@ -75,6 +77,21 @@ const state = Annotation.Root({ items: Annotation<Item[]>() });
 const json = (v: unknown): Prisma.InputJsonValue =>
   JSON.parse(JSON.stringify(v));
 const day = () => new Date().toISOString().slice(0, 10);
+const dailyLimit = () => Number(process.env.COLLECTION_DAILY_LIMIT || 600);
+const jobLimit = () => Number(process.env.COLLECTION_JOB_LIMIT || 500);
+const resetTime = () => Date.parse(day() + 'T00:00:00Z') + 86400000;
+function dailyWait(phase: string) {
+  return {
+    status: 'WAITING',
+    error: JSON.stringify({
+      phase,
+      attempt: 0,
+      at: resetTime(),
+      limited: false,
+      reason: 'Daily request limit reached. Progress saved.',
+    }),
+  };
+}
 function audit(
   user: AuthenticatedUser,
   entityId: string,
@@ -189,17 +206,25 @@ export class Collections {
   }
   private async run(j: CollectionJob, attempt = 0) {
     const where = { id: j.id, version: j.version };
+    let dailyRemaining = dailyLimit();
+    let full: 'job' | 'day' | undefined;
     const reserve = async () =>
       this.db.$transaction(async (tx) => {
-        const daily = Number(process.env.COLLECTION_DAILY_LIMIT || 600),
-          cap = Number(process.env.COLLECTION_JOB_LIMIT || 500);
+        const date = day();
+        if (j.requests >= jobLimit()) {
+          full = 'job';
+          throw Error('Request limit reached');
+        }
         const usage = await tx.collectionUsage.upsert({
-          where: { day: day() },
-          create: { day: day(), requests: 1 },
+          where: { day: date },
+          create: { day: date, requests: 1 },
           update: { requests: { increment: 1 } },
         });
-        if (!(usage.requests <= daily && j.requests < cap))
+        dailyRemaining = dailyLimit() - usage.requests;
+        if (dailyRemaining < 0) {
+          full = 'day';
           throw Error('Request limit reached');
+        }
         const updated = await tx.collectionJob.updateMany({
           where,
           data: { requests: { increment: 1 } },
@@ -210,6 +235,20 @@ export class Collections {
     const reserveMaps = () => this.paceMaps(reserve);
     try {
       const reviewItem = (j.queue as Item[])[0];
+      const source = (j.criteria as { source?: string }).source;
+      if (source !== 'catalog') {
+        const usage = await this.db.collectionUsage.findUnique({
+          where: { day: day() },
+        });
+        dailyRemaining = dailyLimit() - (usage?.requests ?? 0);
+        if (dailyRemaining <= 0 && j.requests < jobLimit()) {
+          await this.db.collectionJob.updateMany({
+            where,
+            data: { ...dailyWait(j.status), version: { increment: 1 } },
+          });
+          return;
+        }
+      }
       if (reviewItem?.reviewsOnly) {
         const criteria = j.criteria as {
           reviewBusinessId: string;
@@ -299,29 +338,22 @@ export class Collections {
       const graph = new StateGraph(state)
         .addNode('discover', async ({ items }) => {
           if (j.status !== 'DISCOVERY') return { items };
-          const excluded = new Set<string>();
-          if (
-            (t.source === 'chromium' && !t.reviewRights) ||
-            t.source === 'places'
-          ) {
-            const history = await this.db.collectionJob.findMany({
-              where: { owner: j.owner, id: { not: j.id } },
-              select: { queue: true },
-            });
-            for (const job of history) {
-              for (const entry of job.queue as Item[]) {
-                if (entry.maps?.href) excluded.add(mapsKey(entry.maps.href));
-                if (entry.placeId) excluded.add(entry.placeId);
-              }
-            }
-          }
+          const excluded =
+            t.source === 'chromium' || t.source === 'places'
+              ? await knownListings(this.db, j.id)
+              : new Set<string>();
           if (t.source === 'chromium') {
             const query = t.query.toLowerCase().includes(t.city.toLowerCase())
               ? t.query
               : t.query + ' ' + t.city + ', ' + t.country;
-            return {
-              items: await discoverMaps(query, t.limit, reserveMaps, excluded),
-            };
+            const discovered = await discoverMaps(
+              query,
+              t.limit,
+              reserveMaps,
+              excluded,
+            );
+            markRepeatedListings(discovered, excluded);
+            return { items: discovered.filter((entry) => !entry.decision) };
           }
           if (t.source === 'catalog') return { items: catalog(t) };
           if (t.source === 'websites')
@@ -386,8 +418,10 @@ export class Collections {
               const pending = items.filter(
                 (entry) => !entry.decision && !entry.collectedAt,
               ).length;
-              const remaining =
-                Number(process.env.COLLECTION_JOB_LIMIT || 500) - j.requests;
+              const remaining = Math.min(
+                dailyRemaining,
+                jobLimit() - j.requests,
+              );
               await enrichSite(
                 websiteRoot.parse(url),
                 item,
@@ -620,9 +654,21 @@ export class Collections {
                 ? pending
                 : items.length,
           error: null,
+          ...(next >= 0 &&
+          (full === 'day' || dailyRemaining === 0) &&
+          j.requests < jobLimit()
+            ? { ...dailyWait('COLLECT'), cursor: next }
+            : {}),
         },
       });
     } catch (e) {
+      if (full === 'day') {
+        await this.db.collectionJob.updateMany({
+          where,
+          data: { ...dailyWait(j.status), version: { increment: 1 } },
+        });
+        return;
+      }
       if (e instanceof TemporaryMapsError) {
         const plan = nextSchedule(j.status, attempt, e);
         if (plan.limited)
@@ -649,7 +695,16 @@ export class Collections {
               : 'Discovery failed. Check source configuration or quota.';
       await this.db.collectionJob.updateMany({
         where,
-        data: { status: 'FAILED', error, version: { increment: 1 } },
+        data: {
+          status: 'FAILED',
+          error:
+            full === 'job'
+              ? 'Job request limit reached (' +
+                jobLimit() +
+                '). Review saved items or increase COLLECTION_JOB_LIMIT before retrying.'
+              : error,
+          version: { increment: 1 },
+        },
       });
     }
   }
@@ -669,6 +724,7 @@ export class Collections {
     });
     return {
       jobs,
+      limits: { daily: dailyLimit(), job: jobLimit(), resetAt: resetTime() },
       usage: await this.db.collectionUsage.findUnique({
         where: { day: day() },
       }),
@@ -723,6 +779,7 @@ export class Collections {
       retry,
       error: retry ? retry.reason : job.error,
       stagedReviews: items[j.cursor]?.mapsReviews?.length ?? 0,
+      skipped: items.filter((entry) => entry.decision === 'duplicate').length,
       total: items.length,
       results: items.map(
         (entry) =>
@@ -908,6 +965,15 @@ export class Collections {
         ) {
           data.criteria = { ...task.parse(j.criteria), source: 'chromium' };
           data.status = 'DISCOVERY';
+        } else if (
+          c.action === 'reviewSaved' &&
+          ['FAILED', 'WAITING'].includes(j.status)
+        ) {
+          const ready = items.findIndex((i) => !i.decision && i.collectedAt);
+          if (ready < 0)
+            throw new ConflictException('No completed businesses yet.');
+          data.cursor = ready;
+          data.status = 'REVIEW';
         } else if (c.action === 'cancel') {
           data.status = 'CANCELLED';
           for (const entry of items) delete entry.mapsReviews;
@@ -1097,10 +1163,23 @@ export class Collections {
             item.decision = c.action;
             const next = items.findIndex((i) => !i.decision && !i.collectedAt);
             const pending = items.findIndex((i) => !i.decision);
+            const ready = items.findIndex((i) => !i.decision && i.collectedAt);
             data.cursor =
-              next >= 0 ? next : pending >= 0 ? pending : items.length;
+              ready >= 0
+                ? ready
+                : next >= 0
+                  ? next
+                  : pending >= 0
+                    ? pending
+                    : items.length;
             data.status =
-              next >= 0 ? 'COLLECT' : pending >= 0 ? 'REVIEW' : 'DONE';
+              ready >= 0
+                ? 'REVIEW'
+                : next >= 0
+                  ? 'COLLECT'
+                  : pending >= 0
+                    ? 'REVIEW'
+                    : 'DONE';
           } else throw new BadRequestException();
           data.queue = json(items);
         } else throw new ConflictException();
