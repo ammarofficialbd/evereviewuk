@@ -1,5 +1,23 @@
+import {
+  mapsPacer,
+  readSchedule,
+  nextSchedule,
+  TemporaryMapsError,
+} from './maps-recovery';
+import {
+  collectMapsReviews,
+  reviewPrefix,
+  saveMapsReviews,
+  selectedReviews,
+} from './maps-reviews';
+import { checkMapsPage, withReviewListing, mapsListing } from './maps-browser';
 import { resolveWebsite } from './source-resolution';
-import { checked, checkProfiles } from './site-checks';
+import {
+  checked,
+  checkProfiles,
+  siteBudget,
+  SiteBudgetReached,
+} from './site-checks';
 import { businessData, enrichSite, tidySuggestions } from './enrichment';
 import { discoverMaps, mapsKey, readMaps, MapsError } from './maps-browser';
 import {
@@ -50,6 +68,7 @@ const command = z
     link: z.string().optional(),
     url: websiteRoot.optional(),
     authorized: z.boolean().optional(),
+    reviewRefs: z.array(z.string().max(175)).max(40).optional(),
   })
   .strict();
 const state = Annotation.Root({ items: Annotation<Item[]>() });
@@ -102,6 +121,8 @@ export class Collections {
     private places: PlacesProviderService,
   ) {}
   private busy = false;
+  private mapsBlockedUntil = 0;
+  private readonly paceMaps = mapsPacer(2000);
   private timer?: NodeJS.Timeout;
   onModuleInit() {
     this.timer = setInterval(() => void this.tick(), 2000);
@@ -113,8 +134,50 @@ export class Collections {
     if (this.busy) return;
     this.busy = true;
     try {
+      const waiting = await this.db.collectionJob.findMany({
+        where: { status: 'WAITING' },
+        select: { id: true, error: true, version: true },
+        orderBy: { updatedAt: 'asc' },
+      });
+      const now = Date.now();
+      for (const row of waiting) {
+        const plan = readSchedule(row.error);
+        if (plan?.limited)
+          this.mapsBlockedUntil = Math.max(this.mapsBlockedUntil, plan.at);
+      }
+      const cooling = this.mapsBlockedUntil > now;
+      for (const row of waiting) {
+        const plan = readSchedule(row.error);
+        if (plan && (plan.at > now || cooling)) continue;
+        const where = { id: row.id, version: row.version, status: 'WAITING' };
+        if (!plan || plan.attempt > 3) {
+          await this.db.collectionJob.updateMany({
+            where,
+            data: {
+              status: 'FAILED',
+              error:
+                (plan?.reason ?? 'Invalid retry schedule') +
+                '. Automatic retries stopped. Review before retrying.',
+              version: { increment: 1 },
+            },
+          });
+          return;
+        }
+        const job = await this.db.collectionJob.findFirst({ where });
+        if (job) await this.run({ ...job, status: plan.phase }, plan.attempt);
+        return;
+      }
       const job = await this.db.collectionJob.findFirst({
-        where: { status: { in: ['DISCOVERY', 'COLLECT'] } },
+        where: {
+          status: { in: ['DISCOVERY', 'COLLECT'] },
+          ...(cooling
+            ? {
+                OR: ['websites', 'catalog'].map((source) => ({
+                  criteria: { path: '$.source', equals: source },
+                })),
+              }
+            : {}),
+        },
         orderBy: { updatedAt: 'asc' },
       });
       if (job) await this.run(job);
@@ -124,7 +187,7 @@ export class Collections {
       this.busy = false;
     }
   }
-  private async run(j: CollectionJob) {
+  private async run(j: CollectionJob, attempt = 0) {
     const where = { id: j.id, version: j.version };
     const reserve = async () =>
       this.db.$transaction(async (tx) => {
@@ -144,13 +207,103 @@ export class Collections {
         if (!updated.count) throw Error('Collection interrupted');
         j.requests++;
       });
+    const reserveMaps = () => this.paceMaps(reserve);
     try {
+      const reviewItem = (j.queue as Item[])[0];
+      if (reviewItem?.reviewsOnly) {
+        const criteria = j.criteria as {
+          reviewBusinessId: string;
+          reviewLimit: 20 | 40;
+          reviewRights: boolean;
+        };
+        const businessId = reviewItem.businessId;
+        if (
+          !businessId ||
+          !reviewItem.maps ||
+          !criteria.reviewRights ||
+          criteria.reviewBusinessId !== businessId
+        )
+          throw new MapsError('Invalid review job.');
+        const business = await this.db.business.findFirst({
+          where: { id: businessId, status: 'PUBLISHED', deletedAt: null },
+          select: {
+            reviews: {
+              where: { externalRef: { startsWith: reviewPrefix } },
+              select: { externalRef: true },
+            },
+          },
+        });
+        if (!business) throw new MapsError('Business is no longer published.');
+        const excluded = new Set(
+          business.reviews.map((r) =>
+            r.externalRef!.slice(reviewPrefix.length),
+          ),
+        );
+        const past = await this.db.collectionJob.findMany({
+          where: {
+            criteria: { path: '$.reviewBusinessId', equals: businessId },
+            status: 'DONE',
+          },
+          select: { queue: true },
+        });
+        for (const previous of past)
+          for (const id of (previous.queue as Item[])[0]?.reviewedRefs ?? [])
+            excluded.add(id);
+        const href = reviewItem.maps.href;
+        const prior = reviewItem.mapsReviews ?? [];
+        for (const r of prior) excluded.add(r.ref);
+        const combined = (rows: typeof prior) =>
+          [...prior, ...rows.filter((row) => !excluded.has(row.ref))].slice(
+            0,
+            criteria.reviewLimit,
+          );
+        const checkpoint = async (rows: typeof prior) => {
+          reviewItem.mapsReviews = combined(rows);
+          const saved = await this.db.collectionJob.updateMany({
+            where,
+            data: { queue: json([reviewItem]) },
+          });
+          if (!saved.count) throw Error('Collection interrupted');
+        };
+        if (prior.length < criteria.reviewLimit) {
+          const fresh = await withReviewListing(href, reserveMaps, (page) =>
+            collectMapsReviews(
+              page,
+              reserveMaps,
+              () => checkMapsPage(page),
+              criteria.reviewLimit,
+              excluded,
+              checkpoint,
+              prior.length,
+            ),
+          );
+          reviewItem.mapsReviews = combined(fresh);
+        } else reviewItem.mapsReviews = prior;
+        reviewItem.collectedAt = new Date().toISOString();
+        if (!reviewItem.mapsReviews.length)
+          reviewItem.warning =
+            'No new written reviews found in the accessible pages.';
+        await this.db.collectionJob.updateMany({
+          where,
+          data: {
+            status: 'REVIEW',
+            queue: json([reviewItem]),
+            version: { increment: 1 },
+            error: null,
+          },
+        });
+        return;
+      }
       const t = task.parse(j.criteria);
+      let quotaReached = false;
       const graph = new StateGraph(state)
         .addNode('discover', async ({ items }) => {
           if (j.status !== 'DISCOVERY') return { items };
           const excluded = new Set<string>();
-          if (t.source === 'chromium' || t.source === 'places') {
+          if (
+            (t.source === 'chromium' && !t.reviewRights) ||
+            t.source === 'places'
+          ) {
             const history = await this.db.collectionJob.findMany({
               where: { owner: j.owner, id: { not: j.id } },
               select: { queue: true },
@@ -166,7 +319,9 @@ export class Collections {
             const query = t.query.toLowerCase().includes(t.city.toLowerCase())
               ? t.query
               : t.query + ' ' + t.city + ', ' + t.country;
-            return { items: await discoverMaps(query, t.limit, reserve, excluded) };
+            return {
+              items: await discoverMaps(query, t.limit, reserveMaps, excluded),
+            };
           }
           if (t.source === 'catalog') return { items: catalog(t) };
           if (t.source === 'websites')
@@ -228,24 +383,51 @@ export class Collections {
             page?: import('playwright').Page,
           ) {
             try {
-              await enrichSite(websiteRoot.parse(url), item, reserve, page);
+              const pending = items.filter(
+                (entry) => !entry.decision && !entry.collectedAt,
+              ).length;
+              const remaining =
+                Number(process.env.COLLECTION_JOB_LIMIT || 500) - j.requests;
+              await enrichSite(
+                websiteRoot.parse(url),
+                item,
+                siteBudget(
+                  reserve,
+                  remaining,
+                  pending,
+                  t.source === 'chromium',
+                ),
+                page,
+              );
             } catch (e) {
-              if (
-                e instanceof Error &&
-                /Request limit reached|Collection interrupted/.test(e.message)
-              )
+              if (e instanceof SiteBudgetReached) {
+                checked(
+                  item,
+                  url,
+                  'Website request budget used. Remaining requests reserved for other businesses.',
+                );
+                if (!item.record?.primaryEmail)
+                  item.warning ??=
+                    'No email found within the batch budget. Recheck this website separately for a deeper search.';
+                return;
+              }
+              if (e instanceof Error && e.message === 'Collection interrupted')
                 throw e;
+              if (e instanceof Error && e.message === 'Request limit reached') {
+                quotaReached = true;
+                item.warning =
+                  'Request limit reached. Partial website results saved for review.';
+                return;
+              }
               item.warning =
-                e instanceof Error && e.message === 'Request limit reached'
-                  ? e.message
-                  : 'Official site unavailable or restricted. Review the available information.';
+                'Official site unavailable or restricted. Review the available information.';
             }
           }
           if (item.maps && (!item.url || item.refreshMaps)) {
             try {
               const details = await readMaps(
                 item.maps,
-                reserve,
+                reserveMaps,
                 async (page, values) => {
                   for (const [k, v] of Object.entries(values))
                     if (v && (!Array.isArray(v) || v.length)) {
@@ -265,6 +447,55 @@ export class Collections {
                     }
                   checked(item, item.maps!.href, 'Maps checked');
                   provenance('Google Maps');
+                  if (t.source === 'chromium' && t.reviewRights) {
+                    const staged = item.mapsReviews ?? [];
+                    const merge = (fresh: typeof staged) =>
+                      [...staged, ...fresh].slice(0, t.reviewLimit);
+                    try {
+                      if (staged.length < t.reviewLimit)
+                        item.mapsReviews = merge(
+                          await collectMapsReviews(
+                            page,
+                            reserveMaps,
+                            () => checkMapsPage(page),
+                            t.reviewLimit,
+                            new Set(staged.map((r) => r.ref)),
+                            async (rows) => {
+                              item.mapsReviews = merge(rows);
+                              const result =
+                                await this.db.collectionJob.updateMany({
+                                  where,
+                                  data: { queue: json(items) },
+                                });
+                              if (!result.count)
+                                throw Error('Collection interrupted');
+                            },
+                            staged.length,
+                          ),
+                        );
+                      item.mapsReviews ??= staged;
+                      checked(
+                        item,
+                        item.maps!.href,
+                        item.mapsReviews.length +
+                          ' written Google reviews available for approval',
+                      );
+                    } catch (e) {
+                      if (
+                        e instanceof MapsError ||
+                        (e instanceof Error &&
+                          /Request limit reached|Collection interrupted/.test(
+                            e.message,
+                          ))
+                      )
+                        throw e;
+                      checked(
+                        item,
+                        item.maps!.href,
+                        'Google reviews unavailable',
+                      );
+                    }
+                  }
                   if (!record.website)
                     await resolveWebsite(item, page, t.city, reserve);
                   if (record.website) await website(record.website, page);
@@ -275,6 +506,7 @@ export class Collections {
               if (!record.name) Object.assign(record, details.record);
             } catch (e) {
               if (
+                e instanceof TemporaryMapsError ||
                 (e instanceof MapsError &&
                   e.message.includes('verification')) ||
                 (e instanceof Error && e.message === 'Request limit reached')
@@ -290,7 +522,11 @@ export class Collections {
             provenance('Google Maps');
           } else {
             provenance(item.url || 'Catalog');
-            if (item.url && t.source !== 'catalog') await website(item.url);
+            const official =
+              t.source === 'catalog'
+                ? record.website
+                : item.url || record.website;
+            if (official) await website(official);
           }
           if (item.maps?.extras) {
             const extras = item.maps.extras;
@@ -369,12 +605,38 @@ export class Collections {
         data: {
           queue: json(items),
           version: { increment: 1 },
-          status: next >= 0 ? 'COLLECT' : pending >= 0 ? 'REVIEW' : 'DONE',
-          cursor: next >= 0 ? next : pending >= 0 ? pending : items.length,
+          status: quotaReached
+            ? 'REVIEW'
+            : next >= 0
+              ? 'COLLECT'
+              : pending >= 0
+                ? 'REVIEW'
+                : 'DONE',
+          cursor: quotaReached
+            ? j.cursor
+            : next >= 0
+              ? next
+              : pending >= 0
+                ? pending
+                : items.length,
           error: null,
         },
       });
     } catch (e) {
+      if (e instanceof TemporaryMapsError) {
+        const plan = nextSchedule(j.status, attempt, e);
+        if (plan.limited)
+          this.mapsBlockedUntil = Math.max(this.mapsBlockedUntil, plan.at);
+        await this.db.collectionJob.updateMany({
+          where,
+          data: {
+            status: 'WAITING',
+            error: JSON.stringify(plan),
+            version: { increment: 1 },
+          },
+        });
+        return;
+      }
       const error =
         e instanceof MapsError
           ? e.message
@@ -438,6 +700,8 @@ export class Collections {
                 category: entry.record?.category,
                 warning: entry.warning,
                 website: !!entry.record?.website,
+                reviewsOnly: entry.reviewsOnly,
+                reviewCount: entry.mapsReviews?.length,
                 phone: !!entry.record?.primaryPhone,
                 email: !!entry.record?.primaryEmail,
                 images: entry.record?.photos?.length || 0,
@@ -450,11 +714,15 @@ export class Collections {
     const j = await this.db.collectionJob.findUnique({ where: { id } });
     if (!j) throw new NotFoundException();
     const { queue, ...job } = j;
+    const retry = j.status === 'WAITING' ? readSchedule(j.error) : undefined;
     const items = queue as Item[];
     const item = j.status === 'REVIEW' ? items[j.cursor] : null;
     if (item) tidySuggestions(item);
     return {
       ...job,
+      retry,
+      error: retry ? retry.reason : job.error,
+      stagedReviews: items[j.cursor]?.mapsReviews?.length ?? 0,
       total: items.length,
       results: items.map(
         (entry) =>
@@ -470,7 +738,10 @@ export class Collections {
       collected: items.filter((entry) => entry.collectedAt || entry.decision)
         .length,
       item,
-      matches: item ? await this.db.business.findMany(match(item)) : [],
+      matches:
+        item && !item.reviewsOnly
+          ? await this.db.business.findMany(match(item))
+          : [],
     };
   }
   @Post() async create(
@@ -509,6 +780,98 @@ export class Collections {
     if (!item) throw new ConflictException();
     return this.db.business.findMany(match({ ...item, record: record.data }));
   }
+  @Post('reviews/:businessId')
+  async startReviews(
+    @Param('businessId') businessId: string,
+    @Body() body: unknown,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    const input = z
+      .object({
+        reviewRights: z.literal(true),
+        reviewLimit: z.union([z.literal(20), z.literal(40)]).default(20),
+        url: z.string().trim().max(1024).optional(),
+      })
+      .strict()
+      .safeParse(body);
+    if (!input.success)
+      throw new BadRequestException(
+        'Confirm review permissions and choose 20 or 40.',
+      );
+    return this.db.$transaction(
+      async (tx) => {
+        const b = await tx.business.findFirst({
+          where: { id: businessId, deletedAt: null, status: 'PUBLISHED' },
+          select: {
+            name: true,
+            city: true,
+            address: true,
+            googleMapsUrl: true,
+          },
+        });
+        if (!b) throw new NotFoundException('Published business not found.');
+        const active = await tx.collectionJob.findFirst({
+          where: {
+            criteria: { path: '$.reviewBusinessId', equals: businessId },
+            status: { notIn: ['DONE', 'CANCELLED'] },
+          },
+          select: { id: true },
+        });
+        if (active) return active;
+        let href: string;
+        try {
+          href = mapsListing(input.data.url || b.googleMapsUrl || '');
+          if (href.length > 1024) throw Error();
+          if (
+            b.googleMapsUrl?.startsWith('https://www.google.com/maps/place/') &&
+            mapsKey(b.googleMapsUrl) !== mapsKey(href)
+          )
+            throw new ConflictException(
+              'This link does not match the saved listing.',
+            );
+        } catch (e) {
+          if (e instanceof ConflictException) throw e;
+          throw new BadRequestException(
+            'Provide the full https://www.google.com/maps/place/ link for this location.',
+          );
+        }
+        const criteria = {
+          source: 'chromium',
+          query: b.name,
+          city: b.city || '',
+          category: 'Google reviews',
+          reviewBusinessId: businessId,
+          reviewLimit: input.data.reviewLimit,
+          reviewRights: true,
+        };
+        const item: Item = {
+          businessId,
+          reviewsOnly: true,
+          maps: { href, label: b.name },
+          record: {
+            name: b.name,
+            address: b.address,
+            city: b.city,
+            category: 'Google reviews',
+          },
+        };
+        const job = await tx.collectionJob.create({
+          data: {
+            owner: user.id,
+            status: 'COLLECT',
+            criteria,
+            queue: json([item]),
+          },
+          select: { id: true },
+        });
+        await tx.auditLog.create({
+          data: audit(user, job.id, 'COLLECT_REVIEWS', criteria),
+        });
+        return job;
+      },
+      { isolationLevel: 'Serializable' },
+    );
+  }
   @Post(':id') async action(
     @Param('id') id: string,
     @Body() body: unknown,
@@ -545,8 +908,11 @@ export class Collections {
         ) {
           data.criteria = { ...task.parse(j.criteria), source: 'chromium' };
           data.status = 'DISCOVERY';
-        } else if (c.action === 'cancel') data.status = 'CANCELLED';
-        else if (
+        } else if (c.action === 'cancel') {
+          data.status = 'CANCELLED';
+          for (const entry of items) delete entry.mapsReviews;
+          data.queue = json(items);
+        } else if (
           c.action === 'pause' &&
           ['COLLECT', 'DISCOVERY', 'REVIEW'].includes(j.status)
         )
@@ -561,7 +927,43 @@ export class Collections {
               ? 'REVIEW'
               : 'COLLECT';
         else if (j.status === 'REVIEW' && item) {
-          if (c.action === 'recrawl') {
+          if (item.reviewsOnly && c.action !== 'select') {
+            const target = (j.criteria as { reviewBusinessId: string })
+              .reviewBusinessId;
+            if (
+              !target ||
+              target !== item.businessId ||
+              !item.maps ||
+              !['approve', 'deny'].includes(c.action)
+            )
+              throw new BadRequestException('Invalid review action.');
+            if (c.action === 'approve') {
+              const selected = selectedReviews(
+                item.mapsReviews ?? [],
+                c.reviewRefs ?? [],
+              );
+              if (!c.authorized || !selected?.length || c.link || c.record)
+                throw new BadRequestException(
+                  'Select reviews for this business.',
+                );
+              const current = await tx.business.findFirst({
+                where: { id: target, deletedAt: null, status: 'PUBLISHED' },
+                select: { id: true },
+              });
+              if (!current)
+                throw new ConflictException('Business is no longer published.');
+              await saveMapsReviews(tx, target, selected, true);
+              data.approved = { increment: selected.length };
+              data.denied = {
+                increment: (item.mapsReviews?.length ?? 0) - selected.length,
+              };
+            } else data.denied = { increment: item.mapsReviews?.length ?? 0 };
+            item.reviewedRefs = item.mapsReviews?.map((r) => r.ref);
+            delete item.mapsReviews;
+            item.decision = c.action;
+            data.cursor = 1;
+            data.status = 'DONE';
+          } else if (c.action === 'recrawl') {
             const index = c.index;
             if (index !== undefined && (!items[index] || items[index].decision))
               throw new ConflictException();
@@ -569,6 +971,7 @@ export class Collections {
               if (!entry.decision && (index === undefined || i === index)) {
                 delete entry.collectedAt;
                 entry.refreshMaps = true;
+                delete entry.mapsReviews;
                 delete entry.warning;
               }
             });
@@ -647,6 +1050,31 @@ export class Collections {
                 });
                 item.businessId = business.id;
               }
+              if (
+                item.maps &&
+                item.maps.href.length <= 1024 &&
+                task.parse(j.criteria).reviewRights
+              )
+                await tx.business.updateMany({
+                  where: { id: item.businessId, googleMapsUrl: null },
+                  data: { googleMapsUrl: item.maps.href },
+                });
+              if (c.reviewRefs?.length) {
+                const criteria = task.parse(j.criteria);
+                const selected = selectedReviews(
+                  item.mapsReviews ?? [],
+                  c.reviewRefs,
+                );
+                if (
+                  !criteria.reviewRights ||
+                  criteria.source !== 'chromium' ||
+                  !item.maps ||
+                  !selected
+                )
+                  throw new BadRequestException('Invalid review selection.');
+
+                await saveMapsReviews(tx, item.businessId, selected);
+              }
               for (const [key, value] of Object.entries(r)) {
                 if (
                   JSON.stringify(value) !==
@@ -665,6 +1093,7 @@ export class Collections {
               item.record = r;
               data.approved = { increment: 1 };
             } else data.denied = { increment: 1 };
+            delete item.mapsReviews;
             item.decision = c.action;
             const next = items.findIndex((i) => !i.decision && !i.collectedAt);
             const pending = items.findIndex((i) => !i.decision);
@@ -684,6 +1113,7 @@ export class Collections {
             cursor: j.cursor,
             version: j.version,
             businessId: item?.businessId,
+            approvedReviewCount: c.reviewRefs?.length || 0,
             placeId: item?.placeId,
           }),
         });

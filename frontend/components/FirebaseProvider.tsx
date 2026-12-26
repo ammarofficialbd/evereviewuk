@@ -123,14 +123,14 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         if (!res.ok) throw Error('Local directory unavailable');
         const {data} = await res.json();
         for (const row of data.items) {
-          listings.push(mapBusinessDoc(row.id, {
+          listings.push({directoryRecord:true,...mapBusinessDoc(row.id, {
             ...row, status: 'published', listingTier: row.listingTier?.toLowerCase(),
             phone: row.primaryPhone, email: row.primaryEmail,
             services: row.services?.map((service: {name:string})=>service.name),
             hours: row.hours?.map((hour:{rawText:string})=>hour.rawText).filter(Boolean).join(', '),
             additionalWebsites: row.socials?.map((social:{profileUrl:string})=>social.profileUrl),
             createdAt: new Date(row.createdAt), updatedAt: new Date(row.updatedAt),
-          }));
+          })});
         }
         if (!data.items.length || listings.length >= data.total) break;
       }

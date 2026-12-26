@@ -1,6 +1,7 @@
 ﻿'use client';
 import { useState, useEffect, useCallback } from 'react';
 import { apiRequest } from '@/lib/backend-api';
+import { ReviewSearch } from './ReviewSearch';
 const root = '/admin/collections';
 const labels = {
   name: 'Business name',
@@ -48,12 +49,20 @@ type Match = {
 type Summary = {
   id: string;
   status: string;
-  criteria: { source: string; query: string; city: string; category: string };
+  criteria: {
+    reviewBusinessId?: string;
+    source: string;
+    query: string;
+    city: string;
+    category: string;
+  };
   approved: number;
   denied: number;
   requests: number;
 };
 type Job = Summary & {
+  stagedReviews?: number;
+  retry?: { attempt: number; at: number; limited: boolean };
   version: number;
   total: number;
   results?: string[];
@@ -62,6 +71,13 @@ type Job = Summary & {
   cursor: number;
   error?: string;
   item?: {
+    reviewsOnly?: boolean;
+    mapsReviews?: {
+      ref: string;
+      author: string;
+      comment: string;
+      rating: number;
+    }[];
     checks?: { url: string; status: string }[];
     placeId?: string;
     maps?: { href: string; label: string; extras?: Record<string, string> };
@@ -90,6 +106,8 @@ function post<T>(url: string, value: unknown) {
   return apiRequest<T>(url, { method: 'POST', body: JSON.stringify(value) });
 }
 type Pending = {
+  reviewsOnly?: boolean;
+  reviewCount?: number;
   id: string;
   index: number;
   version: number;
@@ -118,6 +136,7 @@ export function CollectionPanel({
     [usage, count] = useState(0);
   const [matches, show] = useState<Match[]>([]);
   const running = job?.status === 'COLLECT' || job?.status === 'DISCOVERY';
+  const polling = running || job?.status === 'WAITING';
   const refresh = useCallback(
     async (id?: string) => {
       const data = await apiRequest<{
@@ -137,20 +156,26 @@ export function CollectionPanel({
   );
   useEffect(() => {
     let active = true;
-    const timer = setTimeout(
-      () => {
-        if (active)
-          void refresh(running ? job?.id : undefined).catch((e) =>
-            report(e.message),
-          );
-      },
-      running ? 2500 : 0,
-    );
+    let failures = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      if (!active) return;
+      try {
+        await refresh(polling ? job?.id : undefined);
+        if (active && failures) report('');
+      } catch (e) {
+        if (!active) return;
+        report(e instanceof Error ? e.message : 'Could not refresh the job.');
+        if (polling)
+          timer = setTimeout(poll, Math.min(30000, 2500 * 2 ** ++failures));
+      }
+    }
+    timer = setTimeout(poll, polling ? (running ? 2500 : 5000) : 0);
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [running, job, refresh]);
+  }, [running, polling, job, refresh]);
   async function run(fn: () => Promise<void>) {
     if (busy) return;
     lock(true);
@@ -175,6 +200,53 @@ export function CollectionPanel({
       });
   }
   const item = job?.item;
+  const reviewPicker = item && item.mapsReviews && (
+    <fieldset className="rounded-xl border border-stone-200 p-4 space-y-2">
+      <legend className="font-semibold">
+        Google reviews ({item.mapsReviews.length})
+      </legend>
+      <p className="text-sm text-stone-600">
+        {item.mapsReviews.length
+          ? 'Select only reviews you have permission to publish for this exact location. Unselected reviews will be discarded on approval.'
+          : 'No written reviews retrieved. Try again later.'}
+      </p>
+      <button
+        type="button"
+        className={btn}
+        onClick={(e) => {
+          const boxes = Array.from(
+            e.currentTarget.form!.querySelectorAll<HTMLInputElement>(
+              'input[name="reviewRefs"]',
+            ),
+          );
+          const all = boxes.every((b) => b.checked);
+          boxes.forEach((b) => (b.checked = !all));
+        }}
+      >
+        Select all / clear
+      </button>
+      <div className="max-h-80 overflow-y-auto divide-y">
+        {item.mapsReviews.map((r) => (
+          <label key={r.ref} className="flex gap-3 items-start py-3">
+            <input
+              className="mt-1"
+              type="checkbox"
+              name="reviewRefs"
+              value={r.ref}
+            />
+            <span className="break-words min-w-0">
+              <strong>
+                {r.author} &middot; {r.rating}/5
+              </strong>
+              <span className="block text-sm whitespace-pre-wrap">
+                {r.comment}
+              </span>
+            </span>
+          </label>
+        ))}
+      </div>
+    </fieldset>
+  );
   if (approvals && (!job || job.status === 'DONE')) {
     return (
       <section className="bg-white p-5 rounded-xl border border-stone-200 space-y-4">
@@ -215,6 +287,7 @@ export function CollectionPanel({
                 </div>
                 <span className="text-xs text-teal-800">
                   {[
+                    p.reviewsOnly && (p.reviewCount ?? 0) + ' new reviews',
                     p.phone && 'Phone',
                     p.email && 'Email',
                     p.website && 'Website',
@@ -282,6 +355,7 @@ export function CollectionPanel({
                 }
               >
                 <strong>
+                  {j.criteria.reviewBusinessId && 'Reviews only - '}
                   {j.criteria.query} · {j.criteria.city}
                 </strong>
                 <div className="text-xs mt-1">
@@ -297,6 +371,7 @@ export function CollectionPanel({
             {error}
           </p>
         )}
+        {!job && <ReviewSearch open={refresh} />}
         {!job ? (
           <form
             className="space-y-4"
@@ -306,6 +381,8 @@ export function CollectionPanel({
               const data = {
                 ...Object.fromEntries(f),
                 authorized: true,
+                reviewLimit: Number(f.get('reviewLimit') || 20),
+                reviewRights: source === 'chromium' && f.has('reviewRights'),
                 limit: Number(f.get('limit')),
                 subcategory: f.get('subcategory') || undefined,
                 urls: String(f.get('urls') || '')
@@ -379,8 +456,8 @@ export function CollectionPanel({
                 />
                 <span className="block mt-1 text-xs text-stone-600">
                   Each host starts at its HTTPS homepage. Paths, tracking
-                  parameters and fragments are removed. Duplicate homepages
-                  are checked once.
+                  parameters and fragments are removed. Duplicate homepages are
+                  checked once.
                 </span>
               </label>
             ) : (
@@ -389,6 +466,24 @@ export function CollectionPanel({
                   ? 'Chromium searches Maps using your query and city. It stops at the result limit or the end of the accessible list. Review one business at a time.'
                   : 'Search the permitted records configured on this server.'}
               </p>
+            )}
+            {source === 'chromium' && (
+              <label className="block rounded-xl border border-teal-200 bg-teal-50 p-4 text-sm">
+                <input name="reviewRights" type="checkbox" />{' '}
+                <strong>Include Google reviews</strong>. Collect written reviews
+                per listing, including previously found businesses. I have
+                explicit permission to collect, store and republish these
+                reviews. Public visibility alone does not grant permission.
+              </label>
+            )}
+            {source === 'chromium' && (
+              <label className="block">
+                Review limit per business (when enabled)
+                <select name="reviewLimit" className={input}>
+                  <option>20</option>
+                  <option>40</option>
+                </select>
+              </label>
             )}
             <label className="block">
               <input type="checkbox" required /> I have permission to collect
@@ -418,7 +513,7 @@ export function CollectionPanel({
               {job.denied} denied · {job.requests} requests
             </p>
             <div className="flex flex-wrap gap-2">
-              {item && (
+              {item && !item.reviewsOnly && (
                 <button
                   className={btn}
                   disabled={busy}
@@ -515,13 +610,35 @@ export function CollectionPanel({
                   : job.error || item?.warning}
               </p>
             )}
+            {job.retry && (
+              <p
+                role="status"
+                className="rounded-lg bg-amber-50 p-3 text-amber-900"
+              >
+                {job.retry.attempt <= 3
+                  ? 'Automatic retry ' +
+                    job.retry.attempt +
+                    ' of 3 scheduled for ' +
+                    new Date(job.retry.at).toLocaleString()
+                  : 'Retry limit reached. Waiting for the cooldown to end.'}{' '}
+                {job.retry.limited &&
+                  'Other Maps jobs are on hold during the cooldown.'}
+              </p>
+            )}
+            {!!job.stagedReviews && !item && (
+              <p>{job.stagedReviews} reviews saved in this job for approval.</p>
+            )}
             {running && (
               <p role="status">
-                {job.criteria.source === 'chromium'
-                  ? job.status === 'DISCOVERY'
-                    ? 'Searching Google Maps in Chromium...'
-                    : 'Reading listing ' + (job.cursor + 1) + ' in Chromium...'
-                  : 'Collecting permitted information...'}
+                {job.criteria.reviewBusinessId
+                  ? 'Collecting new reviews only...'
+                  : job.criteria.source === 'chromium'
+                    ? job.status === 'DISCOVERY'
+                      ? 'Searching Google Maps in Chromium...'
+                      : 'Reading listing ' +
+                        (job.cursor + 1) +
+                        ' in Chromium...'
+                    : 'Collecting permitted information...'}
               </p>
             )}
             {!!job.results?.length && (
@@ -564,7 +681,61 @@ export function CollectionPanel({
                 </ol>
               </details>
             )}
-            {item && (
+            {item?.reviewsOnly && (
+              <form
+                key={job.id}
+                className="space-y-4"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const refs = new FormData(e.currentTarget).getAll(
+                    'reviewRefs',
+                  );
+                  if (!refs.length) {
+                    report('Select at least one review.');
+                    return;
+                  }
+                  act('approve', { authorized: true, reviewRefs: refs });
+                }}
+              >
+                <h3 className="font-bold">
+                  Reviews only &middot; {item.record.name}
+                </h3>
+                <p>{item.record.address || item.record.city}</p>
+                <a
+                  className="underline text-teal-800"
+                  target="_blank"
+                  rel="noreferrer"
+                  href={item.maps?.href}
+                >
+                  Verify location on Google Maps
+                </a>
+                {reviewPicker}
+                <div className="flex gap-2">
+                  {!!item.mapsReviews?.length && (
+                    <button disabled={busy} className={primary}>
+                      Approve selected reviews
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className={btn}
+                    onClick={() => {
+                      if (
+                        !item.mapsReviews?.length ||
+                        confirm(
+                          'Dismiss this entire batch? Previously approved reviews will stay unchanged.',
+                        )
+                      )
+                        act('deny');
+                    }}
+                  >
+                    {item.mapsReviews?.length ? 'Dismiss batch' : 'Close batch'}
+                  </button>
+                </div>
+              </form>
+            )}
+            {item && !item.reviewsOnly && (
               <div key={job.id + ':' + job.version} className="space-y-4">
                 <h3 className="font-bold">Review business {job.cursor + 1}</h3>
                 <div className="flex flex-wrap gap-2 items-center">
@@ -607,6 +778,14 @@ export function CollectionPanel({
                   <details className="rounded-xl border p-3">
                     <summary className="cursor-pointer font-semibold">
                       Source history ({item.checks.length})
+                      <span className="ml-2 text-xs font-normal text-stone-600">
+                        Website pages checked{' '}
+                        {
+                          item.checks.filter(
+                            (check) => check.status === 'Page checked',
+                          ).length
+                        }
+                      </span>
                     </summary>
                     <ul className="max-h-64 overflow-y-auto divide-y">
                       {item.checks.map(({ url, status }, i) => (
@@ -733,6 +912,7 @@ export function CollectionPanel({
                       await post(root + '/' + job.id, {
                         version: job.version,
                         action: 'approve',
+                        reviewRefs: f.getAll('reviewRefs'),
                         authorized: true,
                         record,
                         link,
@@ -817,6 +997,7 @@ export function CollectionPanel({
                       </label>
                     ))}
                   </div>
+                  {reviewPicker}
                   {matches.length > 0 && (
                     <label className="block">
                       Possible duplicate · linking keeps the existing listing

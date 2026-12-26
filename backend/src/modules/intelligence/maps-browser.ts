@@ -2,11 +2,14 @@
 import { existsSync } from 'node:fs';
 import { fields, type Item } from './sources';
 
+import { MapsError, TemporaryMapsError, checkResponse } from './maps-recovery';
+
 type Reserve = () => Promise<void>;
 const origin = 'https://www.google.com';
 const blocked =
   'Maps requires consent or access verification. Collection stopped.';
-export class MapsError extends Error {}
+export { MapsError };
+const interruptions = new WeakMap<Page, MapsError>();
 
 export function mapsListing(raw: string) {
   const url = new URL(raw);
@@ -22,7 +25,9 @@ export function mapsListing(raw: string) {
   return url.href;
 }
 
-async function check(page: Page) {
+export async function checkMapsPage(page: Page) {
+  const interruption = interruptions.get(page);
+  if (interruption) throw interruption;
   if (
     !page.url().startsWith(origin + '/maps/') ||
     (await page
@@ -39,6 +44,7 @@ async function withPage<T>(
 ): Promise<T> {
   await reserve();
   let browser: Browser | undefined;
+  let active: Page | undefined;
   try {
     const channel = existsSync(chromium.executablePath())
       ? undefined
@@ -62,6 +68,24 @@ async function withPage<T>(
       acceptDownloads: false,
     });
     const page = await context.newPage();
+    active = page;
+    page.on('response', (res) => {
+      if (
+        !res.url().startsWith(origin + '/maps/') ||
+        !['xhr', 'fetch', 'document'].includes(res.request().resourceType())
+      )
+        return;
+      if ([401, 403].includes(res.status()))
+        interruptions.set(page, new MapsError(blocked));
+      if (res.status() === 429) {
+        try {
+          checkResponse(429, res.headers()['retry-after']);
+        } catch (e) {
+          if (e instanceof MapsError && !interruptions.has(page))
+            interruptions.set(page, e);
+        }
+      }
+    });
     page.setDefaultTimeout(18000);
     await context.route('**/*', (route) => {
       const request = route.request(),
@@ -87,17 +111,32 @@ async function withPage<T>(
       waitUntil: 'domcontentloaded',
       timeout: 30000,
     });
+    if (response && !response.ok()) await checkMapsPage(page);
+    if (response)
+      checkResponse(response.status(), response.headers()['retry-after']);
     if (!response?.ok()) throw new MapsError(blocked);
-    await check(page);
+    await checkMapsPage(page);
     const result = await read(page);
-    await check(page);
+    await checkMapsPage(page);
     return result;
   } catch (e) {
     if (
       e instanceof MapsError ||
-      (e instanceof Error && e.message === 'Request limit reached')
+      (e instanceof Error &&
+        /Request limit reached|Collection interrupted/.test(e.message))
     )
       throw e;
+    if (active) {
+      const interrupted = interruptions.get(active);
+      if (interrupted) throw interrupted;
+      if (
+        e instanceof Error &&
+        /ERR_(CONNECTION_(RESET|TIMED_OUT|CLOSED)|NETWORK_CHANGED|INTERNET_DISCONNECTED|TIMED_OUT)|page\.goto: Timeout/i.test(
+          e.message,
+        )
+      )
+        throw new TemporaryMapsError('Temporary Maps connection error');
+    }
     if (!browser)
       throw new MapsError(
         'Chromium unavailable. Install Chrome or run npx playwright install chromium in backend.',
@@ -135,7 +174,7 @@ export async function discoverMaps(
       .locator('[role="feed"] a[href*="/maps/place/"],h1, #captcha-form')
       .first()
       .waitFor();
-    await check(page);
+    await checkMapsPage(page);
     if (
       !(await feed.count()) &&
       page.url().startsWith(origin + '/maps/place/')
@@ -193,7 +232,7 @@ export async function discoverMaps(
           { timeout: 3500 },
         )
         .catch(() => {});
-      await check(page);
+      await checkMapsPage(page);
     }
     if (!scanned.size)
       throw new MapsError(
@@ -220,7 +259,7 @@ export async function readMaps(
       .first()
       .waitFor({ timeout: 6000 })
       .catch(() => {});
-    await check(page);
+    await checkMapsPage(page);
     const expand = panel
       .locator(
         'button[aria-label*="opening hours" i],button[data-item-id="oh"],[jsaction*="openhours"]',
@@ -329,5 +368,19 @@ export async function readMaps(
           ]),
       ),
     };
+  });
+}
+
+export async function withReviewListing<T>(
+  href: string,
+  reserve: Reserve,
+  run: (page: Page) => Promise<T>,
+) {
+  return withPage(mapsListing(href), reserve, async (page) => {
+    await page.locator('h1').first().waitFor();
+    await checkMapsPage(page);
+    if (mapsKey(page.url()) !== mapsKey(href))
+      throw new MapsError('Listing changed. Verify the Google Maps link.');
+    return run(page);
   });
 }

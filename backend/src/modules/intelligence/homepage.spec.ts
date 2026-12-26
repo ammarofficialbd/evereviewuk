@@ -1,3 +1,4 @@
+import { siteBudget, SiteBudgetReached } from './site-checks';
 import axios from 'axios';
 import { lookup } from 'node:dns/promises';
 import type { Page } from 'playwright';
@@ -170,4 +171,88 @@ it('verifies search leads through homepage links and retains the evidence path',
     home,
     home + 'contact',
   ]);
+});
+
+it('uses a sitemap index for hospital contacts and merges evidence with Maps', async () => {
+  const root = 'https://clinic.test/';
+  fixture({
+    [root]:
+      '<script type="application/ld+json">' +
+      JSON.stringify({
+        '@graph': [
+          {
+            '@type': 'Hospital',
+            name: 'Test Hospital',
+            description: 'Independent hospital',
+            logo: { '@id': '#logo' },
+            availableService: [{ name: 'Cardiology' }],
+            address: { addressRegion: 'Greater London' },
+          },
+          { '@id': '#logo', '@type': 'ImageObject', contentUrl: '/logo.png' },
+        ],
+      }) +
+      '</script><a href="/treatments/knee">Knee surgery</a>',
+    [root + 'sitemap.xml']:
+      '<sitemapindex><sitemap><loc>' +
+      root +
+      'pages.xml</loc></sitemap></sitemapindex>',
+    [root + 'pages.xml']:
+      '<urlset><url><loc>' +
+      root +
+      'enquiries</loc></url><url><loc>https://other.test/contact</loc></url><url><loc>' +
+      root +
+      'login/contact</loc></url></urlset>',
+    [root + 'enquiries']:
+      '<p>Appointments 020 7123 4567</p><p>Reception 020 7123 4568</p><a href="mailto:help@clinic.test">Help</a><p>billing [at] clinic [dot] test</p>',
+  });
+  const item: Item = { record: { primaryPhone: '+442071234567' } };
+  await enrichSite(root, item, jest.fn());
+  expect(item.record).toMatchObject({
+    name: 'Test Hospital',
+    description: 'Independent hospital',
+    logoUrl: root + 'logo.png',
+    state: 'Greater London',
+    primaryEmail: 'help@clinic.test',
+    secondaryEmails: ['billing@clinic.test'],
+    secondaryPhones: ['02071234568'],
+    services: expect.arrayContaining(['Cardiology', 'Knee surgery']),
+  });
+  expect(item.evidence?.secondaryPhones).toMatchObject({
+    source: root + 'enquiries',
+  });
+  expect(get.mock.calls.map(([url]) => url)).toEqual([
+    root + 'robots.txt',
+    root,
+    root + 'sitemap.xml',
+    root + 'pages.xml',
+    root + 'enquiries',
+    root + 'treatments/knee',
+  ]);
+});
+
+it('preserves homepage fields when the request budget ends during sitemap lookup', async () => {
+  fixture({ [home]: '<meta name="description" content="Saved details">' });
+  const item: Item = {};
+  let remaining = 2;
+  await expect(
+    enrichSite(home, item, async () => {
+      if (!remaining--) throw Error('Request limit reached');
+    }),
+  ).rejects.toThrow('Request limit reached');
+  expect(item.record?.description).toBe('Saved details');
+});
+
+it('shares requests across a batch without losing contacts already collected', async () => {
+  fixture({
+    [home]: '<a href="/contact">Contact</a><a href="/about">About</a>',
+    [home + 'contact']: '<a href="mailto:info@clinic.test">Email</a>',
+  });
+  const item: Item = {};
+  const reserve = jest.fn(async () => {});
+  await expect(
+    enrichSite(home, item, siteBudget(reserve, 7, 2)),
+  ).rejects.toBeInstanceOf(SiteBudgetReached);
+  expect(item.record?.primaryEmail).toBe('info@clinic.test');
+  expect(reserve).toHaveBeenCalledTimes(3);
+  expect(siteBudget(reserve, 7, 1)).toBe(reserve);
 });

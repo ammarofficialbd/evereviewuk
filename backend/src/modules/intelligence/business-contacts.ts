@@ -39,7 +39,10 @@ export function findContacts(html: string, profile = false) {
     for (const [k, v] of Object.entries(obj)) {
       if (/^(email|telephone|phone)$/i.test(k)) {
         for (const val of Array.isArray(v) ? v : [v])
-          if (typeof val === 'string') k === 'email' ? email(val) : phone(val);
+          if (typeof val === 'string')
+            k.toLowerCase() === 'email'
+              ? email(val)
+              : phone(val.replace(/^tel:/i, ''));
       } else if (!/author|review|employee|founder|member|comment/i.test(k))
         structured(v, depth + 1);
     }
@@ -84,6 +87,11 @@ export function findContacts(html: string, profile = false) {
   email(body);
   for (const match of body.matchAll(
     /(?:\b(?:phone|tel(?:ephone)?|call(?: us)?|mobile|whatsapp|contact us)\s*[:.]?\s*|(?=\+\d{1,3}\s))(\+?\d[\d ().-]{6,23}\d)/gi,
+  ))
+    phone(match[1]);
+  // UK department numbers are often printed without a label.
+  for (const match of body.matchAll(
+    /(?:^|[^\d+])((?:0|\+44\s*(?:\(0\)\s*)?)[12378](?:[ .-]?\d){9})(?!\d)/g,
   ))
     phone(match[1]);
   return { emails: [...emails], phones: [...phones.values()] };

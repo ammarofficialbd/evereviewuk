@@ -3,6 +3,7 @@ import {
   checkProfiles,
   failure,
   internalLinks,
+  sitemapLinks,
   pageProblem,
   locationRank,
   needsBranchCheck,
@@ -57,10 +58,14 @@ export function parsePage(html: string, url: string) {
     .filter(Boolean);
   const org =
     nodes.find((n) =>
-      /Organization|Business|Company|Store|Restaurant|Hotel|Service/.test(
+      /Organization|Business|Company|Store|Restaurant|Hotel|Hospital|MedicalClinic|Physician|Dentist|Pharmacy/.test(
         n['@type'],
       ),
-    ) || {};
+    ) ||
+    nodes.find((n) => n['@type'] === 'Service') ||
+    {};
+  const resolveRef = (v: any) =>
+    v?.['@id'] ? (nodes.find((n) => n['@id'] === v['@id']) ?? v) : v;
   const links = $('a[href]')
     .toArray()
     .map((el) => ({ href: $(el).attr('href')!, label: clean($(el).text()) }));
@@ -91,7 +96,12 @@ export function parsePage(html: string, url: string) {
       u.pathname.length > 1 &&
       !/share|intent|login|\/watch|\/posts?\//i.test(dest)
     )
-      socials.push(dest.split('?')[0]);
+      socials.push(
+        u.pathname === '/profile.php' &&
+          /^\d+$/.test(u.searchParams.get('id') || '')
+          ? u.origin + u.pathname + '?id=' + u.searchParams.get('id')
+          : dest.split('?')[0],
+      );
     if (/^(wa\.me|api\.whatsapp\.com)$/.test(u.hostname))
       whatsappAddress = dest.split('&')[0];
     if (u.origin !== new URL(url).origin) continue;
@@ -116,7 +126,12 @@ export function parsePage(html: string, url: string) {
         !label.includes('?')
       )
         services.push(label);
-      if (/\/services?\/[^/]+/.test(u.pathname)) services.push(label);
+      if (
+        /\/(?:services?|treatments?|specialities|specialties|procedures|departments|therapies)\/[^/]+/i.test(
+          u.pathname,
+        )
+      )
+        services.push(label);
       if (
         /\/(products?|collections)\/[^/]+/.test(u.pathname) &&
         !/^all$|^view all|^shop all/i.test(label)
@@ -140,6 +155,14 @@ export function parsePage(html: string, url: string) {
     if (n?.['@type'] === 'Product') products.push(n.name);
     if (n?.['@type'] === 'Service') services.push(n.name);
   }
+  for (const raw of [
+    ...list(org.availableService),
+    ...list(org.medicalSpecialty),
+  ]) {
+    const v = resolveRef(raw);
+    const label = clean(v?.name || v);
+    if (label && !URL.canParse(label)) services.push(label);
+  }
   for (const p of [
     ...list(org.founder),
     ...list(org.employee),
@@ -148,7 +171,9 @@ export function parsePage(html: string, url: string) {
     if (clean(p?.name))
       people.push([p.name, p.jobTitle].filter(Boolean).join(' | '));
   }
-  $('[itemtype$="/Person"],.team-member,.team-card').each((_, el) => {
+  $(
+    '[itemtype$="/Person"],.team-member,.team-card,.consultant-card,.doctor-card',
+  ).each((_, el) => {
     const name = clean($(el).find('[itemprop=name],h2,h3,h4').first().text()),
       job = clean(
         $(el)
@@ -196,8 +221,15 @@ export function parsePage(html: string, url: string) {
       services.push(title);
   });
   const logoUrl = absolute(
-    org.logo?.url ||
-      org.logo ||
+    resolveRef(org.logo)?.url ||
+      resolveRef(org.logo)?.contentUrl ||
+      clean(org.logo) ||
+      $('img[alt*="logo" i],img[src*="logo" i],.logo img')
+        .first()
+        .attr('data-src') ||
+      $('img[alt*="logo" i],img[src*="logo" i],.logo img')
+        .first()
+        .attr('src') ||
       $('img[alt*="logo" i],header img').first().attr('src'),
   );
   for (const v of [
@@ -207,7 +239,7 @@ export function parsePage(html: string, url: string) {
       .toArray()
       .map((el) => $(el).attr('data-src') || $(el).attr('src')),
   ]) {
-    const src = absolute(v?.url || v);
+    const src = absolute(resolveRef(v)?.url || resolveRef(v)?.contentUrl || v);
     if (
       src &&
       src !== logoUrl &&
@@ -222,6 +254,10 @@ export function parsePage(html: string, url: string) {
       $('meta[name="description"],meta[property="og:description"]')
         .first()
         .attr('content') ||
+      $('main p,article p,[role=main] p,.intro p')
+        .toArray()
+        .map((el) => clean($(el).text()))
+        .find((t) => t.length >= 40 && !/cookies|privacy policy/i.test(t)) ||
       $('main p,article p').first().text(),
   ).slice(0, 4000);
   const primaryEmail = body.match(/\b[\w.+-]+@[\w.-]+\.[a-z]{2,15}\b/i)?.[0];
@@ -278,6 +314,7 @@ export async function enrichSite(
   );
   const blocked = new Set<string>();
   let attempted = 0;
+  let sitemapChecked = false;
   while (pages.length && attempted < cap) {
     const target = pages.shift()!;
     const host = new URL(target).hostname;
@@ -397,6 +434,24 @@ export async function enrichSite(
           at: new Date(),
         };
       }
+      if (
+        !sitemapChecked &&
+        attempted < cap &&
+        !record.primaryEmail &&
+        !pages.some((link) => locationRank(link, item) <= 0)
+      ) {
+        sitemapChecked = true;
+        const links = await sitemapLinks(
+          record.website || served,
+          item,
+          reserve,
+          policies,
+        );
+        for (const link of links)
+          if (!seen.has(link) && !pages.includes(link) && pages.length < 1000)
+            pages.push(link);
+        pages.sort((a, b) => locationRank(a, item) - locationRank(b, item));
+      }
     } catch (e) {
       const reason = failure(e);
       checked(item, target, reason);
@@ -410,6 +465,9 @@ export async function enrichSite(
   if (pages.length)
     checked(item, url, 'Page limit reached; ' + pages.length + ' links left');
   await checkProfiles(item, reserve, policies);
+  if (!item.warning && !record.primaryEmail)
+    item.warning =
+      'No business email found on checked pages. See source history.';
 }
 export function businessData(r: z.output<typeof fields>) {
   const {

@@ -76,6 +76,8 @@ export const task = z
       .default([])
       .transform((urls) => [...new Set(urls)]),
     authorized: z.literal(true),
+    reviewLimit: z.union([z.literal(20), z.literal(40)]).default(20),
+    reviewRights: z.boolean().optional(),
   })
   .strict()
   .refine(
@@ -123,6 +125,9 @@ export const fields = z
   })
   .strict();
 export type Item = {
+  reviewsOnly?: boolean;
+  reviewedRefs?: string[];
+  mapsReviews?: import('./maps-reviews').MapsReview[];
   duplicate?: { reason: 'email' | 'phone' | 'place ID'; name: string };
   checks?: { url: string; status: string }[];
   refreshMaps?: boolean;
@@ -289,7 +294,7 @@ export async function extract(
       }
     })
     .find((v: any) =>
-      /Organization|LocalBusiness|Restaurant|Store|Hotel|Company/.test(
+      /Organization|LocalBusiness|Restaurant|Store|Hotel|Company|Hospital|MedicalClinic|MedicalBusiness|Physician|Dentist|Pharmacy/.test(
         v?.['@type'],
       ),
     ) as any;

@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
+import { GoogleReviews } from './GoogleReviews';
 import {
   ArrowLeft,
   ArrowRight,
@@ -1392,8 +1393,9 @@ export function BusinessDetailView({ businessId }: { businessId: string }) {
             </div>
 
             <div className="lg:col-span-7 space-y-4">
+              {isPublished && business.directoryRecord && <GoogleReviews key={business.id} businessId={business.id} />}
               <h2 className="font-display text-3xl font-extrabold italic uppercase text-[#0B1219]">
-                All Customer Reviews ({bizReviews.length})
+                Community Reviews ({bizReviews.length})
               </h2>
 
               {bizReviews.length === 0 ? (
@@ -1402,7 +1404,7 @@ export function BusinessDetailView({ businessId }: { businessId: string }) {
                     <MessageSquare className="w-5 h-5" aria-hidden="true" />
                   </div>
                   <h3 className="font-display text-2xl font-extrabold italic uppercase text-[#0B1219]">
-                    No Reviews Yet
+                    No Community Reviews Yet
                   </h3>
                   <p className="text-sm text-[#5A606B] max-w-sm mx-auto">
                     {isPublished

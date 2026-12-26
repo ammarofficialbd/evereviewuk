@@ -27,8 +27,9 @@ it("scrolls past previously collected Maps pages before counting five new shops"
   };
   const page = {
     locator: () => locator,
+    on: jest.fn(),
     setDefaultTimeout: jest.fn(),
-    goto: async () => ({ ok: () => true }),
+    goto: async () => ({ ok: () => true, status:()=>200,headers:()=>({}) }),
     url: () => "https://www.google.com/maps/search/test",
     waitForFunction: async () => {},
   };

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '@shared/decorators/current-user.decorator';
 import { Public } from '@shared/decorators/public.decorator';
@@ -10,6 +10,15 @@ import { ReviewsService } from './reviews.service';
 @Controller('businesses/:businessId/reviews')
 export class ReviewsController {
   constructor(private readonly reviewsService: ReviewsService) {}
+
+  @Public()
+  @Get('google')
+  google(
+    @Param('businessId') businessId: string,
+    @Query('page') page?: string,
+  ) {
+    return this.reviewsService.googleReviews(businessId, Number(page) || 1);
+  }
 
   @Public()
   @Get()

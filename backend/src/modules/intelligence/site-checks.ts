@@ -6,10 +6,29 @@ import { mergeContacts } from './business-contacts';
 
 type Reserve = () => Promise<void>;
 type Policies = NonNullable<Parameters<typeof extract>[3]>;
+export class SiteBudgetReached extends Error {}
+export function siteBudget(
+  reserve: Reserve,
+  remaining: number,
+  pending: number,
+  maps = true,
+) {
+  if (pending <= 1) return reserve;
+  // Reserve one Maps navigation per remaining listing before dividing website requests.
+  let available = Math.max(
+    2,
+    Math.floor((remaining - (maps ? pending - 1 : 0)) / pending),
+  );
+  return async () => {
+    if (available-- <= 0) throw new SiteBudgetReached();
+    await reserve();
+  };
+}
 export function checked(item: Item, url: string, status: string) {
   (item.checks ??= []).push({ url, status });
 }
 export function failure(error: unknown) {
+  if (error instanceof SiteBudgetReached) throw error;
   if (
     error instanceof Error &&
     /Request limit reached|Collection interrupted/.test(error.message)
@@ -17,7 +36,13 @@ export function failure(error: unknown) {
     throw error;
   const e = error as { response?: { status?: number }; code?: string };
   if (e.response?.status) return 'HTTP ' + e.response.status;
-  if (e.code === 'ECONNABORTED') return 'Timeout';
+  if (e.code === 'ENOTFOUND' || e.code === 'EAI_AGAIN')
+    return 'DNS lookup failed';
+  if (e.code && /CERT|TLS|SSL/.test(e.code))
+    return 'HTTPS certificate or connection error';
+  if (error instanceof Error && error.message === 'Expected HTML')
+    return 'Non-HTML response';
+  if (e.code === 'ECONNABORTED' || e.code === 'ETIMEDOUT') return 'Timeout';
   if (error instanceof Error && /restricted|Blocked|delay/i.test(error.message))
     return 'Restricted';
   return 'Unavailable';
@@ -91,9 +116,9 @@ export function needsBranchCheck(link: string, item: Item) {
 export function priority(url: string) {
   const path = new URL(url).pathname.toLowerCase();
   const rank = [
-    /contact|customer[-_]?service|reach-us|get-in-touch|support|help|locations?|find-us|visit-us/,
-    /about|our-story|company|team|people|staff|impressum|opening|hours|who-we-are/,
-    /services?|repairs?|what-we-do|booking|solutions|appointments?|faq|returns|delivery/,
+    /contact|enquir|referrals?|switchboard|customer[-_]?service|reach-us|get-in-touch|support|help|locations?|find-us|visit-us/,
+    /about|our-story|company|team|consultants?|doctors?|people|staff|impressum|opening|hours|who-we-are/,
+    /services?|treatments?|specialties|specialities|departments?|procedures?|repairs?|what-we-do|booking|solutions|appointments?|faq|returns|delivery/,
     /products?|collections?|accessories|electronics|shop|catalog|gallery|brands|menu/,
   ].findIndex((p) => p.test(path));
   return rank < 0 ? 4 : rank;
@@ -158,8 +183,19 @@ export async function renderedHtml(
   parent?: Page,
 ) {
   const $ = load(html);
-  const sparse = $('a[href]').length < 4 && $('script[src]').length > 0;
-  if (!parent && !sparse) return html;
+  const sparse =
+    $('script[src]').length > 0 &&
+    ($('a[href]').length < 4 ||
+      ($('#app, #root, #__next').length > 0 &&
+        $('main, [role=main], #root, #app')
+          .clone()
+          .find('script,style')
+          .remove()
+          .end()
+          .text()
+          .trim().length < 80 &&
+        !$('a[href^=mailto], a[href^=tel]').length));
+  if (!sparse) return html;
   const owned = parent
     ? undefined
     : await chromium.launch({
@@ -214,8 +250,9 @@ export async function renderedHtml(
         if (response) return await route.fulfill(response);
       } catch (e) {
         if (
-          e instanceof Error &&
-          /Request limit reached|Collection interrupted/.test(e.message)
+          e instanceof SiteBudgetReached ||
+          (e instanceof Error &&
+            /Request limit reached|Collection interrupted/.test(e.message))
         )
           interrupted = e;
       }
@@ -235,7 +272,8 @@ export async function renderedHtml(
         .waitForLoadState('networkidle', { timeout: 4500 })
         .catch(() => {});
     }
-    if (interrupted) throw interrupted;
+    if (interrupted && !(interrupted instanceof SiteBudgetReached))
+      throw interrupted;
     return await tab.content();
   } finally {
     await context.close();
@@ -272,4 +310,55 @@ export async function checkProfiles(
       checked(item, link, failure(e));
     }
   }
+}
+
+// Follow only public, same-origin sitemaps. Keep the normal link filters and
+// branch checks for every candidate, including those from a sitemap index.
+export async function sitemapLinks(
+  home: string,
+  item: Item,
+  reserve: Reserve,
+  policies: Policies,
+) {
+  const origin = new URL(home).origin;
+  const hints = policies.get(origin + '/robots.txt')?.getSitemaps() ?? [];
+  const queue = hints.length ? hints.slice(0, 3) : [origin + '/sitemap.xml'];
+  const seen = new Set<string>();
+  const links = new Set<string>();
+  while (queue.length && seen.size < 3) {
+    const url = queue.shift()!;
+    if (
+      !site.safeParse(url).success ||
+      new URL(url).origin !== origin ||
+      seen.has(url)
+    )
+      continue;
+    seen.add(url);
+    try {
+      await extract(url, reserve, undefined, policies, 0, (body) => {
+        const xml = load(body, { xmlMode: true });
+        const anchors = load('<body></body>');
+        for (const el of xml('sitemap > loc, url > loc')
+          .toArray()
+          .slice(0, 10000)) {
+          const loc = xml(el).text().trim();
+          if (!site.safeParse(loc).success || new URL(loc).origin !== origin)
+            continue;
+          if (xml(el).parent().is('sitemap')) {
+            if (queue.length < 10) queue.push(loc);
+          } else if (locationRank(loc, item) < 4) {
+            anchors('body').append(anchors('<a>').attr('href', loc));
+          }
+        }
+        for (const link of internalLinks(anchors.html(), home, item))
+          links.add(link);
+      });
+      checked(item, url, 'Sitemap checked');
+    } catch (e) {
+      const reason = failure(e);
+      checked(item, url, reason);
+      if (/^HTTP (401|403|429)$/.test(reason)) throw e;
+    }
+  }
+  return [...links];
 }

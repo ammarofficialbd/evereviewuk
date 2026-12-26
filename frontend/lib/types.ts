@@ -863,6 +863,7 @@ export interface BusinessProfile {
 }
 
 export interface BusinessListing {
+  directoryRecord?: boolean;
   id: string;
   ownerUid: string;
   ownerName: string;

@@ -1,3 +1,4 @@
+import { reviewPrefix } from '../intelligence/maps-reviews';
 import {
   BadRequestException,
   Injectable,
@@ -18,17 +19,59 @@ export class ReviewsService {
     return ReviewSentiment.NEUTRAL;
   }
 
+  async googleReviews(businessId: string, page = 1) {
+    const business = await this.prisma.business.findFirst({
+      where: { id: businessId, status: 'PUBLISHED', deletedAt: null },
+      select: {
+        googleMapsUrl: true,
+        _count: {
+          select: {
+            reviews: {
+              where: {
+                deletedAt: null,
+                externalRef: { startsWith: reviewPrefix },
+              },
+            },
+          },
+        },
+        reviews: {
+          where: { deletedAt: null, externalRef: { startsWith: reviewPrefix } },
+          orderBy: [{ publishedAt: 'desc' }, { id: 'desc' }],
+          skip: (Math.max(1, Math.min(100000, Math.floor(page))) - 1) * 40,
+          take: 40,
+          select: { id: true, authorName: true, comment: true, rating: true },
+        },
+      },
+    });
+    if (!business) throw new NotFoundException('Business not found.');
+    return {
+      items: business.reviews,
+      total: business._count.reviews,
+      url: business.googleMapsUrl,
+    };
+  }
+
   async listBusinessReviews(businessId: string) {
     const reviews = await this.prisma.businessReview.findMany({
-      where: { businessId, deletedAt: null },
+      where: {
+        businessId,
+        deletedAt: null,
+        OR: [
+          { externalRef: null },
+          { NOT: { externalRef: { startsWith: reviewPrefix } } },
+        ],
+      },
       orderBy: { publishedAt: 'desc' },
     });
 
     const summary = {
       total: reviews.length,
-      positive: reviews.filter((r) => r.sentiment === ReviewSentiment.POSITIVE).length,
-      neutral: reviews.filter((r) => r.sentiment === ReviewSentiment.NEUTRAL).length,
-      negative: reviews.filter((r) => r.sentiment === ReviewSentiment.NEGATIVE).length,
+      positive: reviews.filter((r) => r.sentiment === ReviewSentiment.POSITIVE)
+        .length,
+      neutral: reviews.filter((r) => r.sentiment === ReviewSentiment.NEUTRAL)
+        .length,
+      negative: reviews.filter((r) => r.sentiment === ReviewSentiment.NEGATIVE)
+        .length,
     };
 
     return { items: reviews, summary };
@@ -39,12 +82,16 @@ export class ReviewsService {
     user: AuthenticatedUser,
     dto: CreateBusinessReviewDto,
   ) {
-    const business = await this.prisma.business.findUnique({ where: { id: businessId } });
+    const business = await this.prisma.business.findUnique({
+      where: { id: businessId },
+    });
     if (!business || business.deletedAt) {
       throw new NotFoundException('Business not found.');
     }
     if (business.status !== BusinessStatus.PUBLISHED) {
-      throw new BadRequestException('Reviews can only be submitted for published businesses.');
+      throw new BadRequestException(
+        'Reviews can only be submitted for published businesses.',
+      );
     }
 
     const sentiment = this.classifySentiment(dto.rating);
@@ -64,7 +111,8 @@ export class ReviewsService {
           },
         });
         const newSum = business.ratingSum - existing.rating + dto.rating;
-        const avg = business.reviewCount > 0 ? newSum / business.reviewCount : 0;
+        const avg =
+          business.reviewCount > 0 ? newSum / business.reviewCount : 0;
         await tx.business.update({
           where: { id: businessId },
           data: { ratingSum: newSum, averageRating: Number(avg.toFixed(2)) },
